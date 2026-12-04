@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import Navbar from "@/components/ui/Navbar";
 import { Chess, type Square } from "chess.js";
 import { 
@@ -32,6 +32,16 @@ import {
   type VariantGameSnapshot,
   type DropPieceSymbol,
 } from "@/lib/chess/variants";
+import {
+  VARIANT_SHOWCASES,
+  buildVariantShowcaseFrames,
+  getAtomicBlastRadiusSquares,
+  type VariantShowcaseFrame,
+} from "@/lib/chess/variantShowcases";
+import {
+  VariantPreviewTopBar,
+  BughousePreviewPartnerCard,
+} from "@/components/play/VariantPreviewHud";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { DEFAULT_CLIENT_PREFERENCES, loadClientPreferences, saveClientPreferences } from "@/lib/client-preferences";
 import { useDisplayPreferences } from "@/lib/display-preferences-context";
@@ -145,14 +155,28 @@ const SlidingPiece = ({
 }) => {
   const ref = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current;
-    if (!el || (dxPercent === 0 && dyPercent === 0)) return;
-    el.style.transition = "none";
-    el.style.transform = `translate3d(${dxPercent}%, ${dyPercent}%, 0)`;
-    void el.offsetWidth;
-    el.style.transition = "transform 190ms cubic-bezier(0.22, 1, 0.36, 1)";
-    el.style.transform = "translate3d(0, 0, 0)";
+    if (!el) return;
+
+    el.getAnimations?.().forEach((anim) => anim.cancel());
+    el.style.transform = "";
+    el.style.transition = "";
+
+    if (dxPercent === 0 && dyPercent === 0) return;
+
+    if (typeof el.animate === "function") {
+      const anim = el.animate(
+        [
+          { transform: `translate3d(${dxPercent}%, ${dyPercent}%, 0)` },
+          { transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" }
+      );
+      return () => {
+        anim.cancel();
+      };
+    }
   }, [dxPercent, dyPercent, slideKey]);
 
   return (
@@ -1356,175 +1380,106 @@ function PlayOnlineContent() {
   // Variant Preview State
   const [previewVariant, setPreviewVariant] = useState<string | null>(null);
   const [previewBoardState, setPreviewBoardState] = useState<(string | null)[][] | null>(null);
+  const [previewFrame, setPreviewFrame] = useState<VariantShowcaseFrame | null>(null);
   const [selectedVariant, setSelectedVariant] = useState("standard");
   const [customFen, setCustomFen] = useState("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
   const [customEditorPiece, setCustomEditorPiece] = useState<string | "erase" | null>(null);
 
+  const activePreviewVariant =
+    !matchId && previewFrame
+      ? normalizeVariantId(previewVariant || selectedVariant)
+      : null;
+
+  const atomicPreviewBlastSquares =
+    activePreviewVariant === "atomic" && previewFrame?.snapshot.lastMoveMeta?.wasCapture
+      ? getAtomicBlastRadiusSquares(previewFrame.snapshot.lastMoveMeta.to)
+      : [];
+
   useEffect(() => {
-    if (previewVariant === null && selectedVariant === "standard") {
+    if (matchId || (previewVariant === null && selectedVariant === "standard")) {
       setPreviewBoardState(null);
-      return;
-    }
-    
-    let variantToPreview = previewVariant || selectedVariant;
-    if (variantToPreview === "custom") {
-      try {
-        const game = new Chess(customFen);
-        setPreviewBoardState(game.board().map(r => r.map(p => p ? p.color === 'w' ? p.type.toUpperCase() : p.type : null)));
-      } catch (e) {
-        setPreviewBoardState(null);
+      setPreviewFrame(null);
+      if (!matchId) {
+        setDisplayLastMove(null);
+        setLastAnimatedMove(null);
       }
       return;
     }
 
-
-    const parseFenToBoard = (fen: string): (string | null)[][] => {
-      const [boardPart] = fen.split(" ");
-      return boardPart.split("/").map(row => {
-        const parsedRow: (string | null)[] = [];
-        for (const char of row) {
-          if (!isNaN(parseInt(char))) {
-            for (let i = 0; i < parseInt(char); i++) parsedRow.push(null);
-          } else {
-            parsedRow.push(char);
-          }
-        }
-        return parsedRow;
-      });
-    };
-
-    let initialBoard: (string | null)[][];
-    const FEN_SETUPS: Record<string, string> = {
-      horde: "rnbqkbnr/pppppppp/8/1PP5/PPPPPPPP/PPPPPPPP/PPPPPPPP/PPPPPPPP w kq - 0 1",
-      racingKings: "8/8/8/8/8/8/krbnNBRK/qrbnNBRQ w - - 0 1",
-      kingOfTheHill: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-      crazyhouse: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-      "3check": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-      atomic: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-    };
-
-    if (variantToPreview === "chess960") {
-      const whiteBackRank = generateChess960BackRank();
-      const blackBackRank = whiteBackRank.toLowerCase();
-      initialBoard = Array(8).fill(null).map(() => Array(8).fill(null));
-      for (let i = 0; i < 8; i++) initialBoard[0][i] = blackBackRank[i];
-      for (let i = 0; i < 8; i++) initialBoard[1][i] = "p";
-      for (let i = 0; i < 8; i++) initialBoard[6][i] = "P";
-      for (let i = 0; i < 8; i++) initialBoard[7][i] = whiteBackRank[i];
-    } else {
-      initialBoard = parseFenToBoard(FEN_SETUPS[variantToPreview] || FEN_SETUPS.kingOfTheHill);
+    const variantToPreview = normalizeVariantId(previewVariant || selectedVariant);
+    if (variantToPreview === "custom") {
+      try {
+        const snap = replayVariantGame({
+          variant: "custom",
+          initialFen: customFen,
+          pgn: "",
+        });
+        setPreviewFrame(null);
+        setPreviewBoardState(
+          snap.board.map((r) => r.map((p) => (p ? (p.color === "w" ? p.type.toUpperCase() : p.type) : null)))
+        );
+      } catch {
+        setPreviewFrame(null);
+        setPreviewBoardState(null);
+      }
+      setDisplayLastMove(null);
+      setLastAnimatedMove(null);
+      return;
     }
 
-    setPreviewBoardState(initialBoard);
+    const defs = VARIANT_SHOWCASES[variantToPreview];
+    const showcaseSets = defs.map((def) => buildVariantShowcaseFrames(variantToPreview, def, defs.length));
+    let setIdx = 0;
+    let frameIdx = 0;
 
-    // Simple Walkthrough Animation Loop
-    let moveIndex = 0;
-    const interval = setInterval(() => {
-      setPreviewBoardState(prev => {
-        if (!prev) return prev;
+    const applyShowcaseFrame = (frame: VariantShowcaseFrame, resetHighlights: boolean) => {
+      setPreviewFrame(frame);
+      setPreviewBoardState(
+        frame.snapshot.board.map((r) => r.map((p) => (p ? (p.color === "w" ? p.type.toUpperCase() : p.type) : null)))
+      );
 
-        if (variantToPreview === "chess960") {
-          const whiteBackRank = generateChess960BackRank();
-          const blackBackRank = whiteBackRank.toLowerCase();
-          const newBoard = Array(8).fill(null).map(() => Array(8).fill(null));
-          for (let i = 0; i < 8; i++) newBoard[0][i] = blackBackRank[i];
-          for (let i = 0; i < 8; i++) newBoard[1][i] = "p";
-          for (let i = 0; i < 8; i++) newBoard[6][i] = "P";
-          for (let i = 0; i < 8; i++) newBoard[7][i] = whiteBackRank[i];
-          return newBoard;
-        }
+      if (resetHighlights || !frame.snapshot.lastMoveMeta) {
+        setDisplayLastMove(null);
+        setLastAnimatedMove(null);
+        return;
+      }
 
-        const nextBoard = prev.map(row => [...row]);
-        
-        // Define accurate move sequences for visualization
-        const moves: Record<string, {from: [number, number] | string, to: [number, number]}[]> = {
-          horde: [
-            {from: [4, 4], to: [3, 4]}, // e4-e5
-            {from: [0, 1], to: [2, 2]}, // Nc6
-            {from: [4, 3], to: [3, 3]}, // d4-d5
-            {from: [2, 2], to: [3, 4]}  // Nxe5
-          ],
-          racingKings: [
-            {from: [6, 7], to: [5, 6]}, // Kh2-g3
-            {from: [6, 0], to: [5, 1]}, // Ka2-b3
-            {from: [5, 6], to: [4, 5]}, // Kg3-f4
-            {from: [5, 1], to: [4, 2]}  // Kb3-c4
-          ],
-          kingOfTheHill: [
-            {from: [6, 4], to: [4, 4]}, // e4
-            {from: [1, 4], to: [3, 4]}, // e5
-            {from: [7, 4], to: [6, 4]}, // Ke2
-            {from: [0, 4], to: [1, 4]}, // Ke7
-            {from: [6, 4], to: [5, 3]}, // Kd3
-            {from: [1, 4], to: [2, 3]}, // Kd6
-            {from: [5, 3], to: [4, 3]}  // Kd4 (White reaches center!)
-          ],
-          crazyhouse: [
-            {from: [6, 4], to: [4, 4]}, // e4
-            {from: [1, 3], to: [3, 3]}, // d5
-            {from: [4, 4], to: [3, 3]}, // exd5
-            {from: "drop_p", to: [4, 4]} // P@e4
-          ],
-          "3check": [
-            {from: [6, 4], to: [4, 4]}, // e4
-            {from: [1, 4], to: [2, 4]}, // e6
-            {from: [7, 5], to: [3, 1]}, // Bb5+ (1st)
-            {from: [1, 2], to: [2, 2]}, // c6
-            {from: [3, 1], to: [4, 2]}, // Ba4
-            {from: [1, 3], to: [3, 3]}, // d5
-            {from: [4, 2], to: [3, 1]}, // Bb5+ (2nd)
-            {from: [0, 1], to: [2, 2]}, // Nc6
-            {from: [3, 1], to: [2, 2]}  // Bxc6+ (3rd!)
-          ],
-          atomic: [
-            {from: [6, 4], to: [4, 4]}, // e4
-            {from: [1, 5], to: [2, 5]}, // f6
-            {from: [7, 6], to: [5, 5]}, // Nf3
-            {from: [1, 4], to: [2, 4]}, // e6
-            {from: [5, 5], to: [3, 4]}, // Ne5
-            {from: [0, 6], to: [1, 4]}, // Ne7
-            {from: [3, 4], to: [1, 5]}  // Nxf7 (Boom!)
-          ]
-        };
-
-        const sequence = moves[variantToPreview] || moves.kingOfTheHill;
-        
-        if (moveIndex >= sequence.length) {
-          // Reset after sequence
-          moveIndex = 0;
-          return initialBoard;
-        }
-
-        const move = sequence[moveIndex];
-        
-        if (typeof move.from === "string") {
-           // Handle Crazyhouse piece drops
-           const [color, type] = move.from.replace("drop_", "").split("");
-           nextBoard[move.to[0]][move.to[1]] = move.from.replace("drop_", "");
+      if (!frame.isEndPause) {
+        const lm = frame.snapshot.lastMoveMeta;
+        setDisplayLastMove({ from: lm.from ?? lm.to, to: lm.to });
+        if (lm.from) {
+          setLastAnimatedMove({
+            from: lm.from,
+            to: lm.to,
+            rookFrom: lm.rookFrom,
+            rookTo: lm.rookTo,
+            key: Date.now() + Math.random(),
+          });
         } else {
-           nextBoard[move.to[0]][move.to[1]] = nextBoard[move.from[0]][move.from[1]];
-           nextBoard[move.from[0]][move.from[1]] = null;
+          setLastAnimatedMove(null);
         }
+      }
+    };
 
-        // Atomic explosion simulation
-        if (variantToPreview === "atomic" && moveIndex === sequence.length - 1) {
-           const [r, c] = move.to;
-           for (let dr = -1; dr <= 1; dr++) {
-             for (let dc = -1; dc <= 1; dc++) {
-               if (r+dr >= 0 && r+dr <= 7 && c+dc >= 0 && c+dc <= 7) {
-                 nextBoard[r+dr][c+dc] = null;
-               }
-             }
-           }
-        }
+    applyShowcaseFrame(showcaseSets[0][0], true);
 
-        moveIndex++;
-        return nextBoard;
-      });
-    }, variantToPreview === "chess960" ? 1500 : 1200);
+    if (showcaseSets.length === 1 && showcaseSets[0].length <= 1) {
+      return;
+    }
 
-    return () => clearInterval(interval);
-  }, [previewVariant, selectedVariant, customFen]);
+    const interval = setInterval(() => {
+      frameIdx += 1;
+      if (frameIdx >= showcaseSets[setIdx].length) {
+        frameIdx = 0;
+        setIdx = (setIdx + 1) % showcaseSets.length;
+      }
+      applyShowcaseFrame(showcaseSets[setIdx][frameIdx], frameIdx === 0);
+    }, 1100);
+
+    return () => {
+      clearInterval(interval);
+    };
+  }, [matchId, previewVariant, selectedVariant, customFen]);
 
   const handleBoardThemeChange = (theme: string) => {
     setBoardTheme(theme);
@@ -1813,7 +1768,18 @@ function PlayOnlineContent() {
         
         {/* Left Side: Face Boxes (optional) + Board */}
         <div className={`w-full flex-1 flex flex-col items-center relative transition-all duration-700 ${isInGame ? 'lg:w-auto lg:pr-14 justify-center lg:items-center min-h-0' : 'lg:w-[60%] justify-center lg:items-start lg:justify-end bg-[var(--bg-alt)] p-2 sm:p-4 lg:p-0 rounded-2xl border lg:border-none border-[var(--border)] lg:bg-transparent'}`}>
-          <div className={`w-full flex flex-col lg:flex-row items-center justify-center transition-all duration-500 ${isInGame && showFaceBoxes ? 'lg:gap-3 xl:gap-5' : ''}`}>
+          <div className={`w-full flex flex-col lg:flex-row items-center ${!isInGame && activePreviewVariant === "bughouse" ? 'lg:items-start lg:justify-end lg:gap-3 xl:gap-4' : 'justify-center'} transition-all duration-500 ${isInGame && showFaceBoxes ? 'lg:gap-3 xl:gap-5' : ''}`}>
+            {!isInGame &&
+              activePreviewVariant === "bughouse" &&
+              previewFrame?.partnerSnapshot && (
+                <BughousePreviewPartnerCard
+                  mainSnapshot={previewFrame.snapshot}
+                  partnerSnapshot={previewFrame.partnerSnapshot}
+                  boardTheme={boardTheme}
+                  pieceTheme={pieceTheme}
+                  moveSan={previewFrame.moveSan}
+                />
+              )}
             {isInGame && showFaceBoxes && (
               <div
                 data-testid="face-boxes-rail"
@@ -1868,7 +1834,9 @@ function PlayOnlineContent() {
                 ? showFaceBoxes
                   ? 'max-w-[min(92vw,34dvh)] sm:max-w-[min(86vw,38dvh)] lg:w-[min(390px,calc(100dvh-140px))] lg:max-w-[min(390px,calc(100dvh-140px))] xl:w-[min(500px,calc(100dvh-140px))] xl:max-w-[min(500px,calc(100dvh-140px))] 2xl:w-[min(600px,calc(100dvh-140px))] 2xl:max-w-[min(600px,calc(100dvh-140px))] lg:mt-0'
                   : 'max-w-[min(92vw,42dvh)] sm:max-w-[min(88vw,46dvh)] lg:w-[min(660px,calc(100dvh-140px))] lg:max-w-[min(660px,calc(100dvh-140px))] lg:mx-auto lg:mt-0'
-                : 'max-w-[100%] sm:max-w-[95%] lg:max-w-[70%] lg:min-w-[500px] lg:ml-auto lg:mr-16 lg:mt-12 h-[75vh] max-h-[640px]'
+                : activePreviewVariant === "bughouse"
+                  ? 'order-1 lg:order-2 max-w-[100%] sm:max-w-[95%] lg:w-[min(520px,calc(100%-204px))] lg:min-w-[400px] lg:mr-14 xl:mr-16 lg:mt-12 h-auto lg:h-[75vh] lg:max-h-[640px]'
+                  : 'max-w-[100%] sm:max-w-[95%] lg:max-w-[70%] lg:min-w-[500px] lg:ml-auto lg:mr-16 lg:mt-12 h-[75vh] max-h-[640px]'
             }`}
           >
             
@@ -2002,6 +1970,18 @@ function PlayOnlineContent() {
                     </div>
                   </div>
                 </div>
+              )}
+
+              {!isInGame && previewFrame && activePreviewVariant && (
+                <VariantPreviewTopBar
+                  variant={activePreviewVariant}
+                  snapshot={previewFrame.snapshot}
+                  label={previewFrame.label}
+                  moveSan={previewFrame.moveSan}
+                  moveNumber={previewFrame.moveNumber}
+                  moverColor={previewFrame.moverColor}
+                  pieceTheme={pieceTheme}
+                />
               )}
 
               <div className="w-full aspect-square relative shrink-0">
@@ -2178,12 +2158,25 @@ function PlayOnlineContent() {
                         const isLastMoveSquare = displayLastMove?.from === square || displayLastMove?.to === square;
                         const isDraggedSquare = draggedSquare === square;
                         const isDragOver = dragOverSquare === square;
-                        const squarePieceObj = variantSnapshot.chess.get(square);
+                        const activeBoardSnap = !matchId && previewFrame ? previewFrame.snapshot : variantSnapshot;
+                        const squarePieceObj = activeBoardSnap.chess.get(square);
                         const isKingInCheck = Boolean(
-                          matchId &&
-                          variantSnapshot.inCheck &&
+                          (matchId || previewFrame) &&
+                          activeBoardSnap.inCheck &&
                           squarePieceObj?.type === "k" &&
-                          squarePieceObj?.color === variantSnapshot.turn
+                          squarePieceObj?.color === activeBoardSnap.turn
+                        );
+                        const isHillSquare =
+                          activePreviewVariant === "kingOfTheHill" &&
+                          (square === "d4" || square === "d5" || square === "e4" || square === "e5");
+                        const isRacingFinishSquare =
+                          activePreviewVariant === "racingKings" && square.endsWith("8");
+                        const isAtomicBlastSquare = atomicPreviewBlastSquares.includes(square);
+                        const isPreviewDropTarget = Boolean(
+                          (activePreviewVariant === "crazyhouse" || activePreviewVariant === "bughouse") &&
+                          previewFrame?.snapshot.lastMoveMeta &&
+                          !previewFrame.snapshot.lastMoveMeta.from &&
+                          previewFrame.snapshot.lastMoveMeta.to === square
                         );
 
                         let slideDx = 0;
@@ -2209,7 +2202,8 @@ function PlayOnlineContent() {
                             onClick={() => {
                               if (selectedVariant === "custom" && !matchId && customEditorPiece) {
                                 try {
-                                  const g = new Chess(customFen);
+                                  const g = new Chess();
+                                  g.load(customFen, { skipValidation: true });
                                   if (customEditorPiece === "erase") {
                                     g.remove(square);
                                   } else {
@@ -2237,8 +2231,20 @@ function PlayOnlineContent() {
                             {isDragOver && (
                               <div className="absolute inset-0 ring-[3px] ring-white/85 bg-white/15 z-20 pointer-events-none" />
                             )}
+                            {isHillSquare && (
+                              <div className="absolute inset-0 ring-1 ring-inset ring-amber-400/55 bg-amber-400/12 pointer-events-none z-[2]" />
+                            )}
+                            {isRacingFinishSquare && (
+                              <div className="absolute inset-0 ring-1 ring-inset ring-emerald-400/45 bg-emerald-400/10 pointer-events-none z-[2]" />
+                            )}
                             {isKingInCheck && (
                               <div className="absolute inset-0 bg-red-500/45 animate-pulse shadow-[inset_0_0_20px_rgba(239,68,68,0.75)] z-[5]" />
+                            )}
+                            {isAtomicBlastSquare && (
+                              <div className="absolute inset-0 bg-red-500/30 ring-1 ring-inset ring-red-400/55 animate-pulse pointer-events-none z-[4]" />
+                            )}
+                            {isPreviewDropTarget && (
+                              <div className="absolute inset-0 ring-2 ring-inset ring-[var(--cta-bg)] bg-[var(--cta-bg)]/20 pointer-events-none z-[4]" />
                             )}
                             {isLastMoveSquare && (
                               <div className="absolute inset-[4%] rounded-[4px] bg-amber-300/30" />
@@ -3005,7 +3011,11 @@ function PlayOnlineContent() {
                     </div>
                     
                     <div className="p-2 flex flex-col gap-1 bg-[var(--surface)] rounded-b-xl flex-1">
-                      <div className="w-full">
+                      <div
+                        className="w-full"
+                        onMouseEnter={() => setPreviewVariant("standard")}
+                        onMouseLeave={() => setPreviewVariant(null)}
+                      >
                         <button 
                           onClick={() => setSelectedVariant("standard")}
                           className={`w-full text-left px-4 py-3 rounded-lg hover:bg-[var(--surface-hover)] transition-colors flex items-center group ${selectedVariant === "standard" ? "bg-[var(--surface-hover)]" : ""}`}
