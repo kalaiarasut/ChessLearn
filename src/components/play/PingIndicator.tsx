@@ -18,37 +18,32 @@ export function PingIndicator({
   testId,
 }: PingIndicatorProps) {
   let bars = 4;
-  let barColor = "bg-emerald-500";
-  let badgeBorder = "border-emerald-500/25 bg-emerald-500/10";
+  let barColor = "bg-[var(--text-primary)]";
+  const badgeBorder = "border-[var(--border)] bg-[var(--surface-alt)]";
   let statusText = pingMs !== null ? `${pingMs} ms` : "Connected";
   let qualityText = "Measuring...";
 
   if (!online) {
     bars = 0;
-    barColor = "bg-amber-500";
-    badgeBorder = "border-amber-500/30 bg-amber-500/10";
+    barColor = "bg-[var(--text-muted)]";
     statusText = "Offline";
     qualityText = "Disconnected";
   } else if (pingMs !== null) {
     if (pingMs < 80) {
       bars = 4;
-      barColor = "bg-emerald-500";
-      badgeBorder = "border-emerald-500/25 bg-emerald-500/10";
+      barColor = "bg-[var(--text-primary)]";
       qualityText = "Excellent";
     } else if (pingMs < 160) {
       bars = 3;
-      barColor = "bg-lime-500";
-      badgeBorder = "border-lime-500/25 bg-lime-500/10";
+      barColor = "bg-[var(--text-secondary)]";
       qualityText = "Good";
     } else if (pingMs < 300) {
       bars = 2;
-      barColor = "bg-amber-500";
-      badgeBorder = "border-amber-500/30 bg-amber-500/10";
+      barColor = "bg-[var(--text-muted)]";
       qualityText = "Fair";
     } else {
       bars = 1;
-      barColor = "bg-rose-500";
-      badgeBorder = "border-rose-500/30 bg-rose-500/10";
+      barColor = "bg-[var(--error-text)]";
       qualityText = "Poor";
     }
   } else {
@@ -75,7 +70,7 @@ export function PingIndicator({
             <span
               key={idx}
               className={`w-[2.5px] rounded-full transition-colors ${hClass} ${
-                active ? barColor : "bg-[var(--text-muted)]/30"
+                active ? barColor : "bg-[var(--border-subtle)]"
               }`}
             />
           );
@@ -90,7 +85,7 @@ export function PingIndicator({
         <div className="flex items-center gap-1.5">
           <span
             className={`inline-block w-1.5 h-1.5 rounded-full ${
-              online ? barColor : "bg-amber-500"
+              online ? barColor : "bg-[var(--text-muted)]"
             }`}
           />
           <span className="font-mono font-bold">

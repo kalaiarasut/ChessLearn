@@ -53,7 +53,7 @@ export function FaceVideoBox({
       />
 
       {!hasLiveVideo && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[var(--surface-alt)] px-2 text-center">
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[var(--surface-alt)] px-2 text-center pb-7">
           <div className="w-11 h-11 rounded-full bg-[var(--surface-hover)] border border-[var(--border)] flex items-center justify-center">
             <User className="w-5 h-5 text-[var(--text-secondary)]" />
           </div>
@@ -63,23 +63,23 @@ export function FaceVideoBox({
         </div>
       )}
 
-      {/* Top-right status pills */}
+      {/* Top-right status pills following theme */}
       <div className="absolute top-2 right-2 flex items-center gap-1 z-10">
         <span
-          className={`p-1 rounded-full border backdrop-blur-sm ${
+          className={`p-1 rounded-full border backdrop-blur-sm transition-colors ${
             audioEnabled
-              ? "bg-emerald-500/80 border-emerald-400/60 text-white"
-              : "bg-black/55 border-white/15 text-white/80"
+              ? "bg-[var(--cta-bg)] border-[var(--border-hover)] text-[var(--cta-text)] shadow-sm"
+              : "bg-[var(--surface-alt)]/90 border-[var(--border)] text-[var(--text-muted)]"
           }`}
           title={audioEnabled ? "Mic On" : "Mic Muted"}
         >
           {audioEnabled ? <Mic className="w-3 h-3" /> : <MicOff className="w-3 h-3" />}
         </span>
         <span
-          className={`p-1 rounded-full border backdrop-blur-sm ${
+          className={`p-1 rounded-full border backdrop-blur-sm transition-colors ${
             videoEnabled
-              ? "bg-emerald-500/80 border-emerald-400/60 text-white"
-              : "bg-black/55 border-white/15 text-white/80"
+              ? "bg-[var(--cta-bg)] border-[var(--border-hover)] text-[var(--cta-text)] shadow-sm"
+              : "bg-[var(--surface-alt)]/90 border-[var(--border)] text-[var(--text-muted)]"
           }`}
           title={videoEnabled ? "Camera On" : "Camera Off"}
         >
@@ -87,17 +87,11 @@ export function FaceVideoBox({
         </span>
       </div>
 
-      {/* Bottom name bar */}
-      <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-center justify-between gap-1.5 z-10">
-        <span className="text-[11px] font-bold text-white truncate">
+      {/* Bottom theme-matched name bar */}
+      <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 backdrop-blur-md bg-[var(--surface)]/85 border-t border-[var(--border)] flex items-center justify-between gap-1.5 z-10">
+        <span className="text-[11px] font-bold text-[var(--text-primary)] truncate">
           {name}
         </span>
-        {audioEnabled && (
-          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300 shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-            LIVE
-          </span>
-        )}
       </div>
     </div>
   );

@@ -1072,26 +1072,91 @@ function PlayOnlineContent() {
     toast.info("Opponent declined play again.");
   }, [rematchDeclined, setRematchDeclined]);
   const [abandonTimer, setAbandonTimer] = useState<number | null>(null);
+  const abandonAutoResignedRef = useRef(false);
+
+  // Chess.com disconnect timer: (BaseSeconds + 40 * IncrementSeconds) * 0.1, clamped [30s, 180s]
+  const getAbandonTimeoutSeconds = useCallback((tc: string | null): number => {
+    if (!tc) return 60;
+    let baseSec = 600;
+    let incSec = 0;
+    const minMatch = tc.match(/^(\d+)min$/);
+    const incMatch = tc.match(/^(\d+)\|(\d+)$/);
+    const secMatch = tc.match(/^(\d+)s$/);
+    const dayMatch = tc.match(/^(\d+)d$/);
+    if (incMatch) {
+      baseSec = parseInt(incMatch[1], 10) * 60;
+      incSec = parseInt(incMatch[2], 10);
+    } else if (minMatch) {
+      baseSec = parseInt(minMatch[1], 10) * 60;
+    } else if (secMatch) {
+      baseSec = parseInt(secMatch[1], 10);
+    } else if (dayMatch) {
+      return 180;
+    }
+    const raw = (baseSec + 40 * incSec) * 0.1;
+    return Math.round(Math.min(180, Math.max(30, raw)));
+  }, []);
 
   useEffect(() => {
-    if (gameState.status !== 'in_progress') { setAbandonTimer(null); return; }
-    if (gameState.opponentOnline) { setAbandonTimer(null); return; }
-    // Start 60-second countdown when opponent disconnects during a live game
-    setAbandonTimer(60);
-    const interval = setInterval(() => {
-      setAbandonTimer(prev => {
-        if (prev === null || prev <= 0) { clearInterval(interval); return 0; }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [gameState.opponentOnline, gameState.status]);
+    abandonAutoResignedRef.current = false;
+  }, [matchId]);
+
+  useEffect(() => {
+    if (!isInGame || gameState.status !== 'in_progress') {
+      setAbandonTimer(null);
+      return;
+    }
+    if (gameState.opponentOnline) {
+      abandonAutoResignedRef.current = false;
+      setAbandonTimer(null);
+      return;
+    }
+    // Slight 1.2s presence settle grace before showing disconnect countdown
+    let interval: ReturnType<typeof setInterval> | null = null;
+    const startTimeout = setTimeout(() => {
+      const initialSeconds = getAbandonTimeoutSeconds(gameState.timeControl);
+      setAbandonTimer(initialSeconds);
+      interval = setInterval(() => {
+        setAbandonTimer(prev => {
+          if (prev === null || prev <= 0) {
+            if (interval) clearInterval(interval);
+            return 0;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+    }, 1200);
+    return () => {
+      clearTimeout(startTimeout);
+      if (interval) clearInterval(interval);
+    };
+  }, [isInGame, gameState.opponentOnline, gameState.status, gameState.timeControl, getAbandonTimeoutSeconds]);
+
+  // Auto-resign disconnected opponent once Chess.com abandonment countdown reaches 0
+  useEffect(() => {
+    if (
+      !isInGame ||
+      !matchId ||
+      !userId ||
+      gameState.status !== 'in_progress' ||
+      gameState.opponentOnline ||
+      abandonTimer !== 0 ||
+      abandonAutoResignedRef.current
+    ) {
+      return;
+    }
+    if (userId !== gameState.whitePlayerId && userId !== gameState.blackPlayerId) return;
+    abandonAutoResignedRef.current = true;
+    playSound("game-end");
+    sendGameOver('abandoned', userId, 'by Abandonment', game.pgn());
+    syncGameState(matchId, game.pgn(), 'abandoned', userId);
+  }, [isInGame, matchId, userId, gameState.status, gameState.opponentOnline, gameState.whitePlayerId, gameState.blackPlayerId, abandonTimer, playSound, sendGameOver, game]);
 
   // ── Elo Toast ─────────────────────────────────────────────────────────────────
   const toastShownRef = useRef(false);
 
   useEffect(() => {
-    if (gameState.status === 'finished' && myProfile && userId && !toastShownRef.current) {
+    if ((gameState.status === 'finished' || (gameState.status === 'abandoned' && Boolean(gameState.winnerId))) && myProfile && userId && !toastShownRef.current) {
       toastShownRef.current = true;
       const timer = setTimeout(async () => {
         const { data } = await createSupabaseBrowserClient().from("profiles").select("rating").eq("id", userId).single();
@@ -1586,7 +1651,10 @@ function PlayOnlineContent() {
         <div className={`w-full flex-1 flex flex-col items-center relative transition-all duration-700 ${isInGame ? 'lg:w-auto lg:pr-14 justify-center lg:items-center min-h-0' : 'lg:w-[60%] justify-center lg:items-start lg:justify-end bg-[var(--bg-alt)] p-2 sm:p-4 lg:p-0 rounded-2xl border lg:border-none border-[var(--border)] lg:bg-transparent'}`}>
           <div className={`w-full flex flex-col lg:flex-row items-center justify-center transition-all duration-500 ${isInGame && showFaceBoxes ? 'lg:gap-3 xl:gap-5' : ''}`}>
             {isInGame && showFaceBoxes && (
-              <div className="hidden lg:flex flex-col justify-between w-[152px] xl:w-[188px] 2xl:w-[208px] shrink-0 self-stretch py-1 animate-in fade-in slide-in-from-left-4 duration-500">
+              <div
+                data-testid="face-boxes-rail"
+                className="hidden lg:flex flex-col justify-center gap-3 w-[152px] xl:w-[188px] 2xl:w-[208px] shrink-0 self-stretch py-1 animate-in fade-in slide-in-from-left-4 duration-500"
+              >
                 <FaceVideoBox
                   testId="opponent-face-box"
                   stream={remoteStream}
@@ -1665,7 +1733,7 @@ function PlayOnlineContent() {
                     aria-pressed={isVideoOn}
                     className={`p-2.5 rounded-full transition-all border shadow-lg flex items-center justify-center ${
                       isVideoOn
-                        ? "bg-emerald-500/20 text-emerald-500 border-emerald-500/40 hover:bg-emerald-500/30"
+                        ? "bg-[var(--cta-bg)] text-[var(--cta-text)] border-[var(--border-hover)] hover:bg-[var(--cta-hover)]"
                         : "bg-[var(--surface-alt)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] border-[var(--border)]"
                     }`}
                     title={isVideoOn ? "Turn Camera Off" : "Turn Camera On"}
@@ -1679,7 +1747,7 @@ function PlayOnlineContent() {
                     aria-pressed={isAudioOn}
                     className={`p-2.5 rounded-full transition-all border shadow-lg flex items-center justify-center ${
                       isAudioOn
-                        ? "bg-emerald-500/20 text-emerald-500 border-emerald-500/40 hover:bg-emerald-500/30"
+                        ? "bg-[var(--cta-bg)] text-[var(--cta-text)] border-[var(--border-hover)] hover:bg-[var(--cta-hover)]"
                         : "bg-[var(--surface-alt)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] border-[var(--border)]"
                     }`}
                     title={isAudioOn ? "Mute Mic" : "Turn Mic On"}
@@ -1713,32 +1781,19 @@ function PlayOnlineContent() {
                           testId="opponent-ping-indicator"
                         />
                         {opponentMedia.audio && (
-                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 border border-emerald-500/25 text-[10px] font-semibold" title="Opponent microphone is live">
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[var(--surface-alt)] text-[var(--text-primary)] border border-[var(--border)] text-[10px] font-semibold" title="Opponent microphone is live">
                             <Mic className="w-2.5 h-2.5" />
                           </span>
                         )}
                         {gameState.status === 'in_progress' && !gameState.opponentOnline && abandonTimer !== null && (
-                          <span className="ml-1 text-[10px] font-semibold text-amber-500">
-                            {abandonTimer > 0 ? `Offline (${abandonTimer}s)` : "Disconnected"}
+                          <span data-testid="abandon-countdown" className="ml-1 text-[10px] font-semibold text-[var(--text-secondary)]">
+                            {abandonTimer > 0 ? `Auto-resign in ${abandonTimer}s` : "Auto-resigning..."}
                           </span>
                         )}
                       </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    {abandonTimer === 0 && gameState.status === 'in_progress' && !gameState.opponentOnline && (
-                      <button
-                        onClick={() => {
-                          if (matchId && userId) {
-                            sendGameOver('abandoned', userId, 'by Abandonment', game.pgn());
-                            syncGameState(matchId, game.pgn(), 'abandoned', userId);
-                          }
-                        }}
-                        className="px-2.5 py-1 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] text-[11px] font-bold rounded-md transition-colors"
-                      >
-                        Claim Win
-                      </button>
-                    )}
                     <div className={`px-3 py-0.5 border rounded-lg font-mono font-bold text-[14px] shadow-inner w-[72px] text-center transition-colors ${
                       !isMyTurnFn() && gameState.status === "in_progress"
                         ? "bg-[var(--text-primary)] text-[var(--bg)] border-[var(--text-primary)]"
@@ -2109,7 +2164,7 @@ function PlayOnlineContent() {
                           testId="my-ping-indicator"
                         />
                         {isAudioOn && (
-                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 border border-emerald-500/25 text-[10px] font-semibold" title="Your microphone is live">
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[var(--surface-alt)] text-[var(--text-primary)] border border-[var(--border)] text-[10px] font-semibold" title="Your microphone is live">
                             <Mic className="w-2.5 h-2.5" />
                           </span>
                         )}
@@ -2440,26 +2495,13 @@ function PlayOnlineContent() {
                       
                       <div className="w-full flex items-center justify-between p-4 bg-[var(--surface-alt)] rounded-lg border border-[var(--border)]">
                         <div className="flex items-center gap-3">
-                          <div className={`w-3 h-3 rounded-full ${gameState.opponentOnline ? 'bg-green-500' : 'bg-red-500'}`} />
+                          <div className={`w-3 h-3 rounded-full ${gameState.opponentOnline ? 'bg-[var(--text-primary)]' : 'bg-[var(--error-text)]'}`} />
                           <span className="text-sm font-semibold text-[var(--text-primary)]">
                             {gameState.status === 'invite_only' || gameState.status === 'waiting' 
                               ? 'Waiting for connection...' 
-                              : (gameState.opponentOnline ? 'Opponent Connected' : `Opponent Disconnected${abandonTimer !== null ? ` (${abandonTimer}s)` : ''}`)}
+                              : (gameState.opponentOnline ? 'Opponent Connected' : `Opponent Disconnected${abandonTimer !== null ? ` (auto-resign in ${abandonTimer}s)` : ''}`)}
                           </span>
                         </div>
-                        {abandonTimer === 0 && gameState.status === 'in_progress' && (
-                          <button
-                            onClick={() => {
-                              if (matchId && userId) {
-                                sendGameOver('abandoned', userId, 'by Abandonment', game.pgn());
-                                syncGameState(matchId, game.pgn(), 'abandoned', userId);
-                              }
-                            }}
-                            className="px-3 py-1 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] text-xs font-bold rounded transition-colors"
-                          >
-                            Claim Win
-                          </button>
-                        )}
                         </div>
 
                       <button 

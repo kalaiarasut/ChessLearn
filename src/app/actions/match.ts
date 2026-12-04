@@ -223,8 +223,8 @@ export async function syncGameState(matchId: string, pgn: string, status: string
     return;
   }
 
-  // If match finished and hasn't had ratings applied yet, compute and atomically apply both players' ratings
-  if (status === "finished" && updatedRows && updatedRows.length > 0) {
+  // If match finished or abandoned mid-game with a winner and hasn't had ratings applied yet, compute and atomically apply both players' ratings
+  if ((status === "finished" || (status === "abandoned" && Boolean(winnerId))) && updatedRows && updatedRows.length > 0) {
     const match = updatedRows[0];
     if (!match.white_player_id || !match.black_player_id || match.ratings_applied) return;
 
