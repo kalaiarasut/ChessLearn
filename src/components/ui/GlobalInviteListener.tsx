@@ -2,10 +2,11 @@
 
 import { useEffect, useState } from "react";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
-import { Play, X, User, Dices } from "lucide-react";
+import { Play, User, Dices } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
 import { joinFriendMatch } from "@/app/actions/match";
+import { toast } from "sonner";
 
 type InvitePayload = {
   inviterId: string;
@@ -15,6 +16,17 @@ type InvitePayload = {
   timeControl: string;
   variant?: string;
 };
+
+function playNotifySound() {
+  try {
+    if (typeof window === "undefined") return;
+    const enabled = window.localStorage.getItem("ChessLearn-soundEnabled");
+    if (enabled === "false") return;
+    const audio = new Audio("/sounds/notify.mp3");
+    audio.volume = 0.7;
+    audio.play().catch(() => {});
+  } catch {}
+}
 
 export default function GlobalInviteListener() {
   const [invite, setInvite] = useState<InvitePayload | null>(null);
@@ -26,6 +38,20 @@ export default function GlobalInviteListener() {
     let channel: ReturnType<typeof supabase.channel> | null = null;
     let activeUserId: string | null = null;
 
+    const sendBusyNotice = (inviterId: string, matchId: string, username?: string) => {
+      const ch = supabase.channel(`invites:${inviterId}`);
+      ch.subscribe(async (status: any) => {
+        if (status === "SUBSCRIBED") {
+          await ch.send({
+            type: "broadcast",
+            event: "invite_busy",
+            payload: { matchId, username },
+          });
+          supabase.removeChannel(ch);
+        }
+      });
+    };
+
     const subscribeForUser = (uid: string) => {
       if (activeUserId === uid && channel) return;
       if (channel) {
@@ -35,12 +61,23 @@ export default function GlobalInviteListener() {
       activeUserId = uid;
       channel = supabase.channel(`invites:${uid}`);
       channel
-        .on('broadcast', { event: 'game_invite' }, ({ payload }: any) => {
-          setInvite(payload as InvitePayload);
+        .on("broadcast", { event: "game_invite" }, ({ payload }: any) => {
+          const inv = payload as InvitePayload;
+          const activeGameId = (window as any).__chessifyActiveMatchId;
+          if (activeGameId && activeGameId !== inv.matchId) {
+            sendBusyNotice(inv.inviterId, inv.matchId, (window as any).__chessifyUsername);
+            toast.info(`${inv.inviterUsername} invited you, but you're already in another game.`);
+            return;
+          }
+          playNotifySound();
+          setInvite(inv);
           setTimeLeft(10);
         })
-        .on('broadcast', { event: 'invite_rejected' }, () => {
-          alert("Your match invitation was rejected.");
+        .on("broadcast", { event: "invite_rejected" }, () => {
+          toast.info("Your match invitation was declined.");
+        })
+        .on("broadcast", { event: "invite_busy" }, ({ payload }: any) => {
+          toast.error(`${payload?.username || "That player"} is already in another game.`);
         })
         .subscribe();
     };
@@ -72,9 +109,9 @@ export default function GlobalInviteListener() {
   // Timer countdown
   useEffect(() => {
     if (!invite) return;
-    
+
     if (timeLeft <= 0) {
-      setInvite(null); // Auto-reject / clear on timeout
+      setInvite(null);
       return;
     }
 
@@ -90,9 +127,18 @@ export default function GlobalInviteListener() {
     const matchId = invite.matchId;
     setInvite(null);
     try {
-      await joinFriendMatch(matchId);
+      const res = await joinFriendMatch(matchId);
+      if (res && !res.success) {
+        toast.error(res.message || "Could not join match.");
+        if (res.error === "self_in_game" && res.activeMatchId) {
+          router.push(`/play/online?matchId=${res.activeMatchId}`);
+        }
+        return;
+      }
     } catch (e) {
       console.error("Failed to join friend match", e);
+      toast.error("Failed to join match.");
+      return;
     }
     router.push(`/play/online?matchId=${matchId}&invite=1`);
   };
@@ -100,16 +146,16 @@ export default function GlobalInviteListener() {
   const handleReject = async () => {
     if (!invite) return;
     try {
-      const { rejectMatch } = await import('@/app/actions/match');
+      const { rejectMatch } = await import("@/app/actions/match");
       await rejectMatch(invite.matchId);
-      
+
       const channel = supabase.channel(`invites:${invite.inviterId}`);
       channel.subscribe(async (status: any) => {
-        if (status === 'SUBSCRIBED') {
+        if (status === "SUBSCRIBED") {
           await channel.send({
-            type: 'broadcast',
-            event: 'invite_rejected',
-            payload: { matchId: invite.matchId }
+            type: "broadcast",
+            event: "invite_rejected",
+            payload: { matchId: invite.matchId },
           });
           supabase.removeChannel(channel);
         }
@@ -145,26 +191,26 @@ export default function GlobalInviteListener() {
                 Rating: {invite.inviterRating} &bull; {invite.timeControl}
                 {invite.variant && invite.variant !== "standard" && ` \u2022 ${invite.variant}`}
               </p>
-              
+
               <div className="flex w-full gap-3 mt-5">
-                <button 
+                <button
                   onClick={handleReject}
                   className="flex-1 py-2.5 rounded-xl bg-[var(--surface)] hover:bg-[var(--surface-hover)] border border-[var(--border)] text-[var(--text-primary)] font-bold transition-colors"
                 >
                   Decline
                 </button>
-                <button 
+                <button
                   onClick={handleAccept}
                   className="flex-1 py-2.5 rounded-xl bg-[var(--cta-bg)] hover:brightness-110 text-white font-bold transition-colors flex items-center justify-center gap-2"
                 >
                   <Play className="w-4 h-4 fill-white" />
-                  Accept
+                  Accept ({timeLeft}s)
                 </button>
               </div>
             </div>
             {/* Progress bar line at the bottom */}
             <div className="h-1 w-full bg-[var(--surface)]">
-              <motion.div 
+              <motion.div
                 className="h-full bg-[var(--cta-bg)]"
                 initial={{ width: "100%" }}
                 animate={{ width: "0%" }}

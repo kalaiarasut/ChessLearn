@@ -19,6 +19,11 @@ export interface RealtimeMatchState {
   updatedAt: string | null;
 }
 
+export interface RematchOffer {
+  newMatchId: string;
+  senderId: string;
+}
+
 const INITIAL_GAME_STATE: RealtimeMatchState = {
   pgn: "",
   status: "waiting",
@@ -46,7 +51,9 @@ function countPgnTokens(pgn: string): number {
 
 export function useRealtimeMatch(matchId: string | null, currentUserId?: string | null) {
   const [drawOfferReceived, setDrawOfferReceived] = useState(false);
-  const [rematchOfferReceived, setRematchOfferReceived] = useState<string | null>(null);
+  const [rematchOfferReceived, setRematchOfferReceived] = useState<RematchOffer | null>(null);
+  const [rematchAcceptedMatchId, setRematchAcceptedMatchId] = useState<string | null>(null);
+  const [rematchDeclined, setRematchDeclined] = useState(false);
   const [gameState, setGameState] = useState<RealtimeMatchState>(INITIAL_GAME_STATE);
   const [chatMessages, setChatMessages] = useState<{ senderId: string; text: string; timestamp: number }[]>([]);
   const [isLoading, setIsLoading] = useState(Boolean(matchId));
@@ -61,6 +68,8 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
   useEffect(() => {
     setDrawOfferReceived(false);
     setRematchOfferReceived(null);
+    setRematchAcceptedMatchId(null);
+    setRematchDeclined(false);
     setChatMessages([]);
     setError(null);
     setGameState(INITIAL_GAME_STATE);
@@ -155,9 +164,25 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
       })
       .on("broadcast", { event: "draw_offer" }, () => setDrawOfferReceived(true))
       .on("broadcast", { event: "rematch_offer" }, ({ payload }: any) => {
-        if (payload && payload.newMatchId) {
-          setRematchOfferReceived(payload.newMatchId);
+        if (payload?.newMatchId) {
+          setRematchDeclined(false);
+          setRematchOfferReceived({
+            newMatchId: payload.newMatchId,
+            senderId: payload.senderId || "",
+          });
         }
+      })
+      .on("broadcast", { event: "rematch_accept" }, ({ payload }: any) => {
+        if (payload?.newMatchId) {
+          setRematchAcceptedMatchId(payload.newMatchId);
+        }
+      })
+      .on("broadcast", { event: "rematch_decline" }, () => {
+        setRematchDeclined(true);
+        setRematchOfferReceived(null);
+      })
+      .on("broadcast", { event: "rematch_cancel" }, () => {
+        setRematchOfferReceived(null);
       })
       .on("broadcast", { event: "draw_decline" }, () => setDrawOfferReceived(false))
       .on("broadcast", { event: "chat_status" }, ({ payload }: any) => {
@@ -199,8 +224,6 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
                 ? prev.status
                 : payload.new.status;
 
-            // Never regress chatStatus from enabled -> disabled/pending via stale postgres_changes,
-            // or from pending_* -> disabled unless broadcast explicitly declined it.
             let nextChatStatus = payload.new.chat_status ?? prev.chatStatus;
             if (prev.chatStatus === "enabled") {
               nextChatStatus = "enabled";
@@ -283,9 +306,41 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
     channelRef.current.send({ type: "broadcast", event: "draw_decline" });
   }, []);
 
-  const sendRematchOffer = useCallback(async (newMatchId: string) => {
+  const sendRematchOffer = useCallback(async (newMatchId: string, senderId?: string) => {
     if (!channelRef.current) return;
-    await channelRef.current.send({ type: "broadcast", event: "rematch_offer", payload: { newMatchId } });
+    await channelRef.current.send({
+      type: "broadcast",
+      event: "rematch_offer",
+      payload: { newMatchId, senderId: senderId || currentUserIdRef.current || "" },
+    });
+  }, []);
+
+  const sendRematchAccept = useCallback(async (newMatchId: string) => {
+    if (!channelRef.current) return;
+    await channelRef.current.send({
+      type: "broadcast",
+      event: "rematch_accept",
+      payload: { newMatchId },
+    });
+  }, []);
+
+  const sendRematchDecline = useCallback(async (newMatchId: string) => {
+    setRematchOfferReceived(null);
+    if (!channelRef.current) return;
+    await channelRef.current.send({
+      type: "broadcast",
+      event: "rematch_decline",
+      payload: { newMatchId },
+    });
+  }, []);
+
+  const sendRematchCancel = useCallback(async (newMatchId: string) => {
+    if (!channelRef.current) return;
+    await channelRef.current.send({
+      type: "broadcast",
+      event: "rematch_cancel",
+      payload: { newMatchId },
+    });
   }, []);
 
   const sendChatStatus = useCallback((chatStatus: RealtimeMatchState["chatStatus"]) => {
@@ -325,6 +380,13 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
     declineDrawOffer,
     rematchOfferReceived,
     setRematchOfferReceived,
+    rematchAcceptedMatchId,
+    setRematchAcceptedMatchId,
+    rematchDeclined,
+    setRematchDeclined,
     sendRematchOffer,
+    sendRematchAccept,
+    sendRematchDecline,
+    sendRematchCancel,
   };
 }

@@ -22,6 +22,21 @@ export async function findOrCreateMatch(timeControl?: string) {
     return { error: "needs_onboarding" };
   }
 
+  // Prevent joining/creating a new match if already in an active in-progress match
+  const activeCutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const { data: activeSelf } = await supabase
+    .from("matches")
+    .select("id")
+    .eq("status", "in_progress")
+    .gt("updated_at", activeCutoff)
+    .or(`white_player_id.eq.${user.id},black_player_id.eq.${user.id}`)
+    .limit(1)
+    .maybeSingle();
+
+  if (activeSelf?.id) {
+    return { error: "self_in_game", matchId: activeSelf.id, message: "You are already in another active game." };
+  }
+
   // Call the Postgres function
   const { data: matchId, error } = await supabase.rpc("join_matchmaking", { rating_tolerance: 150.0 });
   
@@ -46,11 +61,47 @@ export async function findOrCreateMatch(timeControl?: string) {
 /**
  * Creates an invite-only match to play with a friend.
  */
-export async function createFriendMatch(initialPgn: string = "", timeControl?: string, variant?: string, initialFen?: string) {
+export async function createFriendMatch(
+  initialPgn: string = "",
+  timeControl?: string,
+  variant?: string,
+  initialFen?: string,
+  targetFriendId?: string
+) {
   const supabase = await createSupabaseServerClient();
   const { data: { user } } = await supabase.auth.getUser();
 
   if (!user) throw new Error("Must be logged in.");
+
+  const activeCutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const { data: activeSelf } = await supabase
+    .from("matches")
+    .select("id")
+    .eq("status", "in_progress")
+    .gt("updated_at", activeCutoff)
+    .or(`white_player_id.eq.${user.id},black_player_id.eq.${user.id}`)
+    .limit(1)
+    .maybeSingle();
+
+  if (activeSelf?.id) {
+    return {
+      error: "self_in_game" as const,
+      activeMatchId: activeSelf.id,
+      message: "You are already in another active game.",
+    };
+  }
+
+  if (targetFriendId) {
+    const { data: statuses } = await supabase.rpc("get_players_in_active_game", {
+      p_user_ids: [targetFriendId],
+    });
+    if (Array.isArray(statuses) && statuses.some((s: any) => s.user_id === targetFriendId && s.in_game)) {
+      return {
+        error: "opponent_in_game" as const,
+        message: "This player is already in another game.",
+      };
+    }
+  }
 
   const { data: match, error } = await supabase.from("matches").insert({
     white_player_id: user.id,
@@ -103,12 +154,36 @@ export async function joinFriendMatch(matchId: string) {
 
   if (!user) throw new Error("Must be logged in.");
 
+  const activeCutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const { data: activeSelf } = await supabase
+    .from("matches")
+    .select("id")
+    .eq("status", "in_progress")
+    .gt("updated_at", activeCutoff)
+    .neq("id", matchId)
+    .or(`white_player_id.eq.${user.id},black_player_id.eq.${user.id}`)
+    .limit(1)
+    .maybeSingle();
+
+  if (activeSelf?.id) {
+    return {
+      success: false,
+      error: "self_in_game" as const,
+      activeMatchId: activeSelf.id,
+      message: "You are already in another active game.",
+    };
+  }
+
   // Use the SECURITY DEFINER RPC to bypass RLS safely
   const { error } = await supabase.rpc("join_invite_match", { match_id: matchId });
 
   if (error) {
     console.error("joinFriendMatch error:", error);
-    throw new Error("Failed to join match.");
+    return {
+      success: false,
+      error: "unavailable" as const,
+      message: "This match invitation is no longer available.",
+    };
   }
 
   return { success: true };

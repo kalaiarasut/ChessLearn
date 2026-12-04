@@ -9,7 +9,7 @@ import {
 import themeManifest from "@/data/themeManifest.json";
 import { useTheme } from "@/lib/theme-context";
 import { SettingsModalLayout, BoardPiecesSettingsTab } from "@/components/settings-layout";
-import PlayersTab from "@/components/ui/PlayersTab";
+import PlayersTab, { fetchSocialSnapshot, readCachedSocialData, type SocialDataSnapshot } from "@/components/ui/PlayersTab";
 import GamesHistory from "@/components/ui/GamesHistory";
 import { Tooltip } from "@/components/ui/Tooltip";
 import Link from "next/link";
@@ -23,6 +23,7 @@ import { useDisplayPreferences } from "@/lib/display-preferences-context";
 import { ACHIEVEMENTS } from "@/lib/data/gamification";
 import { showAchievement } from "@/components/ui/AchievementToast";
 import { evaluateMoveAchievements, evaluateGameEndAchievements } from "@/lib/chess/achievement-engine";
+import { toast } from "sonner";
 
 const VARIANTS = [
   { id: "chess960", label: "Chess960", desc: "Randomized back rank starting position." },
@@ -100,6 +101,72 @@ const BoardImage = ({ src, className, children }: { src: string; className?: str
       </div>
     </div>
   );
+};
+
+const ALL_SOUND_NAMES = [
+  "move-self",
+  "move-opponent",
+  "capture",
+  "castle",
+  "promote",
+  "move-check",
+  "game-start",
+  "game-end",
+  "illegal",
+  "notify",
+  "premove",
+  "tenseconds",
+] as const;
+
+const SlidingPiece = ({
+  dxPercent,
+  dyPercent,
+  slideKey,
+  children,
+}: {
+  dxPercent: number;
+  dyPercent: number;
+  slideKey: number;
+  children: React.ReactNode;
+}) => {
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || (dxPercent === 0 && dyPercent === 0)) return;
+    el.style.transition = "none";
+    el.style.transform = `translate3d(${dxPercent}%, ${dyPercent}%, 0)`;
+    void el.offsetWidth;
+    el.style.transition = "transform 190ms cubic-bezier(0.22, 1, 0.36, 1)";
+    el.style.transform = "translate3d(0, 0, 0)";
+  }, [dxPercent, dyPercent, slideKey]);
+
+  return (
+    <div ref={ref} className="w-full h-full will-change-transform">
+      {children}
+    </div>
+  );
+};
+
+const getSquareCoords = (square: Square, flipped: boolean) => {
+  const col = FILES.indexOf(square[0] as (typeof FILES)[number]);
+  const row = 8 - parseInt(square[1], 10);
+  return {
+    visRow: flipped ? 7 - row : row,
+    visCol: flipped ? 7 - col : col,
+  };
+};
+
+const getCastleRookSquares = (move: { flags: string; to: string }): { rookFrom?: Square; rookTo?: Square } => {
+  if (move.flags.includes("k")) {
+    const rank = move.to[1];
+    return { rookFrom: `h${rank}` as Square, rookTo: `f${rank}` as Square };
+  }
+  if (move.flags.includes("q")) {
+    const rank = move.to[1];
+    return { rookFrom: `a${rank}` as Square, rookTo: `d${rank}` as Square };
+  }
+  return {};
 };
 
 const getPieceIcon = (code: string | null, pieceTheme: string) => {
@@ -223,6 +290,20 @@ function PlayOnlineContent() {
   
   const [userId, setUserId] = useState<string | null>(null);
   
+  // Kick off social prefetch as soon as local session is available (0ms) instead of waiting for auth.getUser() RTT
+  useEffect(() => {
+    const supabase = createSupabaseBrowserClient();
+    supabase.auth.getSession().then(({ data: { session } }: any) => {
+      const sid = session?.user?.id;
+      if (!sid) return;
+      const cached = readCachedSocialData(sid);
+      if (cached) setSocialSnapshot(cached);
+      fetchSocialSnapshot(sid).then((snap) => {
+        if (snap) setSocialSnapshot(snap);
+      });
+    });
+  }, []);
+
   useEffect(() => {
     createSupabaseBrowserClient().auth.getUser().then(({ data }: any) => {
       if (!data.user) {
@@ -237,15 +318,64 @@ function PlayOnlineContent() {
   const { 
     gameState, isLoading: isMatchLoading, error: matchError, sendMove, sendGameOver, sendChatStatus,
     chatMessages, sendChatMessage, drawOfferReceived, setDrawOfferReceived, sendDrawOffer, declineDrawOffer,
-    rematchOfferReceived, setRematchOfferReceived, sendRematchOffer
+    rematchOfferReceived, setRematchOfferReceived, rematchAcceptedMatchId, setRematchAcceptedMatchId,
+    rematchDeclined, setRematchDeclined, sendRematchOffer, sendRematchAccept, sendRematchDecline, sendRematchCancel
   } = useRealtimeMatch(matchId, userId);
   const [rematchSent, setRematchSent] = useState(false);
+  const [rematchSentCountdown, setRematchSentCountdown] = useState(10);
+  const [rematchOfferCountdown, setRematchOfferCountdown] = useState(10);
+  const myRematchMatchIdRef = useRef<string | null>(null);
+  const rematchAbortedRef = useRef(false);
+  const [isSearchingNext, setIsSearchingNext] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
+  const [socialSnapshot, setSocialSnapshot] = useState<SocialDataSnapshot | null>(null);
+  const [activeSelfMatchId, setActiveSelfMatchId] = useState<string | null>(null);
   const [moveTimes, setMoveTimes] = useState<number[]>([]);
   const [lastMoveTimestamp, setLastMoveTimestamp] = useState<number>(Date.now());
   const [ratingRangeEnabled, setRatingRangeEnabled] = useState(false);
   const [ratingMin, setRatingMin] = useState(-50);
   const [ratingMax, setRatingMax] = useState(50);
+
+  // Prefetch friends/social data and check if player has an active in-progress game
+  useEffect(() => {
+    if (!userId) return;
+    const cached = readCachedSocialData(userId);
+    if (cached) setSocialSnapshot(cached);
+    fetchSocialSnapshot(userId).then((snap) => {
+      if (snap) setSocialSnapshot(snap);
+    });
+  }, [userId]);
+
+  useEffect(() => {
+    if (!userId || matchId) {
+      setActiveSelfMatchId(null);
+      return;
+    }
+    const cutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    createSupabaseBrowserClient()
+      .from("matches")
+      .select("id")
+      .eq("status", "in_progress")
+      .gt("updated_at", cutoff)
+      .or(`white_player_id.eq.${userId},black_player_id.eq.${userId}`)
+      .limit(1)
+      .maybeSingle()
+      .then(({ data }: any) => {
+        setActiveSelfMatchId(data?.id ?? null);
+      });
+  }, [userId, matchId]);
+
+  // Expose live active match ID for GlobalInviteListener busy detection
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    (window as any).__chessifyActiveMatchId =
+      matchId && gameState.status === "in_progress" ? matchId : null;
+    return () => {
+      if (typeof window !== "undefined") {
+        (window as any).__chessifyActiveMatchId = null;
+      }
+    };
+  }, [matchId, gameState.status]);
 
   // Gamification state
   const [gamificationState, setGamificationState] = useState<Record<string, { current: number, max: number, unlocked: boolean }>>({});
@@ -264,7 +394,14 @@ function PlayOnlineContent() {
   useEffect(() => {
     if (!userId) return;
     createSupabaseBrowserClient().from("profiles").select("username, rating").eq("id", userId).single()
-      .then(({ data }: any) => { if (data) setMyProfile({ username: data.username, rating: Math.round(data.rating) }); });
+      .then(({ data }: any) => {
+        if (data) {
+          setMyProfile({ username: data.username, rating: Math.round(data.rating) });
+          if (typeof window !== "undefined") {
+            (window as any).__chessifyUsername = data.username;
+          }
+        }
+      });
   }, [userId]);
 
   useEffect(() => {
@@ -328,27 +465,102 @@ function PlayOnlineContent() {
     return `${m}:${s.toString().padStart(2, "0")}`;
   };
 
+  // ── Online Game Preferences ────────────────────────────────────────────────
+  const [clientPreferences, setClientPreferences] = useState(DEFAULT_CLIENT_PREFERENCES);
+
+  useEffect(() => {
+    setClientPreferences(loadClientPreferences());
+  }, []);
+
+  const onlinePreferences = clientPreferences.online;
+
+  const updateOnlinePreferences = (updates: Partial<typeof onlinePreferences>) => {
+    setClientPreferences((previous) => {
+      const next = { ...previous, online: { ...previous.online, ...updates } };
+      saveClientPreferences(next);
+      return next;
+    });
+  };
+
   // ── Sound System ─────────────────────────────────────────────────────────────
   const audioPoolRef = useRef<Record<string, HTMLAudioElement[]>>({});
   const nextAudioRef = useRef<Record<string, number>>({});
+  const audioUnlockedRef = useRef(false);
+  const lowTimePlayedRef = useRef(false);
+  const gameStartSoundPlayedRef = useRef<string | null>(null);
+  const gameEndSoundPlayedRef = useRef<string | null>(null);
+
+  // Preload all sound pools on mount
+  useEffect(() => {
+    if (typeof Audio === "undefined") return;
+    for (const name of ALL_SOUND_NAMES) {
+      if (!audioPoolRef.current[name]) {
+        audioPoolRef.current[name] = Array.from({ length: 3 }, () => {
+          const a = new Audio(`/sounds/${name}.mp3`);
+          a.preload = "auto";
+          try { a.load(); } catch {}
+          return a;
+        });
+        nextAudioRef.current[name] = 0;
+      }
+    }
+
+    const unlock = () => {
+      if (audioUnlockedRef.current) return;
+      audioUnlockedRef.current = true;
+      for (const name of ALL_SOUND_NAMES) {
+        const a = audioPoolRef.current[name]?.[0];
+        if (!a) continue;
+        try {
+          a.muted = true;
+          const p = a.play();
+          if (p && typeof p.then === "function") {
+            p.then(() => {
+              a.pause();
+              a.currentTime = 0;
+              a.muted = false;
+            }).catch(() => {
+              a.muted = false;
+            });
+          } else {
+            a.muted = false;
+          }
+        } catch {
+          a.muted = false;
+        }
+      }
+    };
+
+    window.addEventListener("pointerdown", unlock, { once: true, passive: true });
+    window.addEventListener("keydown", unlock, { once: true, passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+    };
+  }, []);
 
   const playSound = useCallback((name: string) => {
     if (!soundEnabled) return;
     if (typeof Audio === "undefined") return;
     if (!audioPoolRef.current[name]) {
       audioPoolRef.current[name] = Array.from({ length: 3 }, () => {
-        const a = new Audio(`/sounds/${name}.mp3`); a.preload = "auto"; return a;
+        const a = new Audio(`/sounds/${name}.mp3`);
+        a.preload = "auto";
+        return a;
       });
       nextAudioRef.current[name] = 0;
     }
     const pool = audioPoolRef.current[name];
     const idx = nextAudioRef.current[name] ?? 0;
-    pool[idx].currentTime = 0;
-    pool[idx].volume = 0.8;
-    pool[idx].play().catch(() => {});
+    const audio = pool[idx];
+    const volume = Math.max(0, Math.min(1, (onlinePreferences.masterVolume ?? 80) / 100));
+    audio.muted = false;
+    audio.currentTime = 0;
+    audio.volume = volume;
+    audio.play().catch(() => {});
     nextAudioRef.current[name] = (idx + 1) % pool.length;
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [soundEnabled]);
+  }, [soundEnabled, onlinePreferences.masterVolume]);
 
   // ── Arrow / Highlight Drawing (right-click) ───────────────────────────────
   const [arrows, setArrows] = useState<{ from: Square; to: Square; color?: string }[]>([]);
@@ -440,9 +652,16 @@ function PlayOnlineContent() {
   // Auto-join invite matches if we're not the creator
   useEffect(() => {
     if (matchId && gameState.status === "invite_only" && userId && gameState.whitePlayerId !== userId && gameState.blackPlayerId !== userId) {
-      joinFriendMatch(matchId).catch(console.error);
+      joinFriendMatch(matchId).then((res) => {
+        if (res && !res.success) {
+          toast.error(res.message || "Could not join match.");
+          if (res.error === "self_in_game" && res.activeMatchId) {
+            router.push(`/play/online?matchId=${res.activeMatchId}`);
+          }
+        }
+      }).catch(console.error);
     }
-  }, [matchId, gameState.status, userId, gameState.whitePlayerId, gameState.blackPlayerId]);
+  }, [matchId, gameState.status, userId, gameState.whitePlayerId, gameState.blackPlayerId, router]);
 
   // Board State
   const [game, setGame] = useState(new Chess());
@@ -483,12 +702,17 @@ function PlayOnlineContent() {
       if (myTurn) {
         setMyClock(prev => {
           const next = Math.max(0, prev - delta);
+          if (next > 0 && next <= 10000 && !lowTimePlayedRef.current && onlinePreferences.lowTimeWarning) {
+            lowTimePlayedRef.current = true;
+            setTimeout(() => playSound("tenseconds"), 0);
+          }
           if (next <= 0 && !timeoutHandledRef.current && meta.matchId && meta.status === "in_progress" && meta.userId) {
             timeoutHandledRef.current = true;
             const oppId = meta.userId === meta.whitePlayerId ? meta.blackPlayerId : meta.whitePlayerId;
             if (oppId) {
               const pgnNow = g.pgn();
               setTimeout(() => {
+                playSound("game-end");
                 sendGameOver("finished", oppId, "by Timeout", pgnNow);
                 syncGameState(meta.matchId!, pgnNow, "finished", oppId);
               }, 0);
@@ -501,7 +725,7 @@ function PlayOnlineContent() {
       }
     }, 100);
     return () => clearInterval(interval);
-  }, [gameState.status, sendGameOver]);
+  }, [gameState.status, sendGameOver, playSound, onlinePreferences.lowTimeWarning]);
 
   const [boardState, setBoardState] = useState<(string | null)[][]>(() => {
     const g = new Chess();
@@ -542,10 +766,17 @@ function PlayOnlineContent() {
       setGame(newGame);
       setBoardState(newGame.board().map(row => row.map(p => p ? (p.color === 'w' ? p.type.toUpperCase() : p.type) : null)));
 
-      // Show last move highlight
+      // Show last move highlight + smooth slide animation
       if (history.length > 0) {
         const lastMove = history[history.length - 1];
         setDisplayLastMove({ from: lastMove.from, to: lastMove.to });
+        const rook = getCastleRookSquares(lastMove);
+        setLastAnimatedMove({
+          from: lastMove.from as Square,
+          to: lastMove.to as Square,
+          ...rook,
+          key: Date.now() + Math.random(),
+        });
       }
 
       // Play appropriate sound for opponent's move
@@ -559,6 +790,10 @@ function PlayOnlineContent() {
         }, 1000);
       } else if (newGame.inCheck()) {
         playSound("move-check");
+      } else if (history.length > 0 && history[history.length - 1].promotion) {
+        playSound("promote");
+      } else if (history.length > 0 && (history[history.length - 1].flags.includes("k") || history[history.length - 1].flags.includes("q"))) {
+        playSound("castle");
       } else if (history.length > 0 && history[history.length - 1].captured) {
         playSound("capture");
       } else {
@@ -587,7 +822,10 @@ function PlayOnlineContent() {
     setGame(fresh);
     setBoardState(fresh.board().map(row => row.map(p => p ? (p.color === 'w' ? p.type.toUpperCase() : p.type) : null)));
     setDisplayLastMove(null);
+    setLastAnimatedMove(null);
     setSelectedSquare(null);
+    setDraggedSquare(null);
+    setDragOverSquare(null);
     setLegalTargets([]);
     setArrows([]);
     setHighlightedSquares([]);
@@ -595,13 +833,19 @@ function PlayOnlineContent() {
     setShowResignConfirm(false);
     clockInitialized.current = false;
     timeoutHandledRef.current = false;
+    lowTimePlayedRef.current = false;
     const defaultMs = parseTimeControl(null);
     setMyClock(defaultMs);
     setOpponentClock(defaultMs);
     setRematchSent(false);
+    setRematchSentCountdown(10);
+    setRematchOfferCountdown(10);
+    myRematchMatchIdRef.current = null;
+    rematchAbortedRef.current = false;
     toastShownRef.current = false;
     setInGameTab("moves");
     setUnreadChat(false);
+    lastSeenChatCountRef.current = 0;
     gamificationIncrementsRef.current = {};
 
     if (matchId) {
@@ -612,13 +856,22 @@ function PlayOnlineContent() {
 
   const [selectedSquare, setSelectedSquare] = useState<Square | null>(null);
   const [draggedSquare, setDraggedSquare] = useState<Square | null>(null);
+  const [dragOverSquare, setDragOverSquare] = useState<Square | null>(null);
   const [legalTargets, setLegalTargets] = useState<Square[]>([]);
   const [displayLastMove, setDisplayLastMove] = useState<{from: string, to: string} | null>(null);
+  const [lastAnimatedMove, setLastAnimatedMove] = useState<{
+    from: Square;
+    to: Square;
+    rookFrom?: Square;
+    rookTo?: Square;
+    key: number;
+  } | null>(null);
 
   // In-game transition state
   const [isInGame, setIsInGame] = useState(false);
   const [inGameTab, setInGameTab] = useState<"moves" | "chat" | "info">("moves");
   const [unreadChat, setUnreadChat] = useState(false);
+  const lastSeenChatCountRef = useRef(0);
 
   // Track whether this is a friend invite match (invite_only → in_progress)
   // Detected via URL param (set by acceptor) or by seeing invite_only status (set by inviter)
@@ -633,6 +886,10 @@ function PlayOnlineContent() {
   // Transition to in-game: immediate for friend invites, 1.5s delay for matchups
   useEffect(() => {
     if (gameState.status === "in_progress" && !isInGame) {
+      if (matchId && gameStartSoundPlayedRef.current !== matchId) {
+        gameStartSoundPlayedRef.current = matchId;
+        playSound("game-start");
+      }
       if (isFriendInvite) {
         setIsInGame(true); // instant — no connection screen needed
       } else {
@@ -642,8 +899,12 @@ function PlayOnlineContent() {
     } else if (gameState.status === "waiting" || gameState.status === "invite_only") {
       setIsInGame(false); // Reset to lobby when waiting for opponent
     }
+    if ((gameState.status === "finished" || gameState.status === "abandoned") && isInGame && matchId && gameEndSoundPlayedRef.current !== matchId) {
+      gameEndSoundPlayedRef.current = matchId;
+      playSound("game-end");
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameState.status, isFriendInvite]);
+  }, [gameState.status, isFriendInvite, matchId, isInGame]);
 
 
   const [showSettings, setShowSettings] = useState(false);
@@ -654,24 +915,111 @@ function PlayOnlineContent() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [activeSettingsModalTab, setActiveSettingsModalTab] = useState("board");
 
-  // ── Online Game Preferences ────────────────────────────────────────────────
-  const [clientPreferences, setClientPreferences] = useState(DEFAULT_CLIENT_PREFERENCES);
+  // Play notify sound on incoming draw offer
+  useEffect(() => {
+    if (drawOfferReceived) {
+      playSound("notify");
+    }
+  }, [drawOfferReceived, playSound]);
+
+  // Play notify sound when opponent sends a chat request
+  useEffect(() => {
+    if (opponentChatRequested && inGameTab !== "chat") {
+      playSound("notify");
+    }
+  }, [opponentChatRequested, inGameTab, playSound]);
+
+  // ── Rematch / Play Again Countdown + Simultaneous Press Convergence ──────────
+  useEffect(() => {
+    if (!rematchSent) return;
+    if (rematchSentCountdown <= 0) {
+      const createdId = myRematchMatchIdRef.current;
+      myRematchMatchIdRef.current = null;
+      setRematchSent(false);
+      setRematchSentCountdown(10);
+      if (createdId) {
+        sendRematchCancel(createdId).catch(() => {});
+        cancelOpenMatch(createdId).catch(() => {});
+      }
+      toast.info("Play again request expired.");
+      return;
+    }
+    const t = setTimeout(() => setRematchSentCountdown(prev => prev - 1), 1000);
+    return () => clearTimeout(t);
+  }, [rematchSent, rematchSentCountdown, sendRematchCancel]);
 
   useEffect(() => {
-    setClientPreferences(loadClientPreferences());
-  }, []);
+    if (!rematchOfferReceived) return;
 
-  const onlinePreferences = clientPreferences.online;
+    // Simultaneous Play Again press: deterministically converge on one match!
+    if (rematchSent && userId) {
+      const oppSenderId = rematchOfferReceived.senderId;
+      const iAmCanonicalHost = oppSenderId ? userId < oppSenderId : userId === gameState.whitePlayerId;
+      if (iAmCanonicalHost) {
+        // Keep my created match (or in-flight creation) and wait for opponent's automatic accept
+        setRematchOfferReceived(null);
+        return;
+      } else {
+        // Secondary side: abort/cancel any own match and auto-accept opponent's match
+        rematchAbortedRef.current = true;
+        const myDuplicateId = myRematchMatchIdRef.current;
+        const targetMatchId = rematchOfferReceived.newMatchId;
+        myRematchMatchIdRef.current = null;
+        setRematchSent(false);
+        setRematchOfferReceived(null);
+        (async () => {
+          if (myDuplicateId) {
+            sendRematchCancel(myDuplicateId).catch(() => {});
+            cancelOpenMatch(myDuplicateId).catch(() => {});
+          }
+          const res = await joinFriendMatch(targetMatchId);
+          if (res && !res.success) {
+            toast.error(res.message || "Could not join rematch.");
+            return;
+          }
+          await sendRematchAccept(targetMatchId);
+          router.push(`/play/online?matchId=${targetMatchId}&invite=1`);
+        })();
+        return;
+      }
+    }
 
-  const updateOnlinePreferences = (updates: Partial<typeof onlinePreferences>) => {
-    setClientPreferences((previous) => {
-      const next = { ...previous, online: { ...previous.online, ...updates } };
-      saveClientPreferences(next);
-      return next;
-    });
-  };
+    playSound("notify");
+    setRematchOfferCountdown(10);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rematchOfferReceived]);
 
-  // ── Abandon Timer ────────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!rematchOfferReceived) return;
+    if (rematchOfferCountdown <= 0) {
+      setRematchOfferReceived(null);
+      return;
+    }
+    const t = setTimeout(() => setRematchOfferCountdown(prev => prev - 1), 1000);
+    return () => clearTimeout(t);
+  }, [rematchOfferReceived, rematchOfferCountdown, setRematchOfferReceived]);
+
+  useEffect(() => {
+    if (!rematchAcceptedMatchId) return;
+    myRematchMatchIdRef.current = null;
+    setRematchSent(false);
+    const nextId = rematchAcceptedMatchId;
+    setRematchAcceptedMatchId(null);
+    router.push(`/play/online?matchId=${nextId}&invite=1`);
+  }, [rematchAcceptedMatchId, setRematchAcceptedMatchId, router]);
+
+  useEffect(() => {
+    if (!rematchDeclined) return;
+    const createdId = myRematchMatchIdRef.current;
+    myRematchMatchIdRef.current = null;
+    setRematchSent(false);
+    setRematchSentCountdown(10);
+    setRematchDeclined(false);
+    if (createdId) {
+      cancelOpenMatch(createdId).catch(() => {});
+    }
+    toast.info("Opponent declined play again.");
+  }, [rematchDeclined, setRematchDeclined]);
   const [abandonTimer, setAbandonTimer] = useState<number | null>(null);
 
   useEffect(() => {
@@ -979,14 +1327,14 @@ function PlayOnlineContent() {
     setBoardState(g.board().map(row => row.map(p => p ? (p.color === 'w' ? p.type.toUpperCase() : p.type) : null)));
   };
 
-  const makeMove = (sourceSquare: Square, targetSquare: Square, promotionPiece = 'q') => {
+  const makeMove = (sourceSquare: Square, targetSquare: Square, promotionPiece = 'q', skipSlide = false) => {
     try {
       const moves = game.moves({ verbose: true });
       const move = moves.find(m => m.from === sourceSquare && m.to === targetSquare);
       
       if (move) {
         // Auto-promote to Queen for simplicity
-        const moveResult = game.move({ from: sourceSquare, to: targetSquare, promotion: 'q' });
+        const moveResult = game.move({ from: sourceSquare, to: targetSquare, promotion: promotionPiece });
         if (moveResult) {
           const inc = evaluateMoveAchievements(moveResult, userId === gameState.whitePlayerId);
           for (const [title, val] of Object.entries(inc)) {
@@ -1009,6 +1357,17 @@ function PlayOnlineContent() {
 
           updateBoard(game);
           setDisplayLastMove({ from: sourceSquare, to: targetSquare });
+          if (!skipSlide) {
+            const rook = getCastleRookSquares(moveResult);
+            setLastAnimatedMove({
+              from: sourceSquare,
+              to: targetSquare,
+              ...rook,
+              key: Date.now() + Math.random(),
+            });
+          } else {
+            setLastAnimatedMove(null);
+          }
           setSelectedSquare(null);
           setLegalTargets([]);
           setArrows([]);
@@ -1042,6 +1401,10 @@ function PlayOnlineContent() {
             }).catch(err => console.error(err));
           } else if (game.inCheck()) {
             playSound("move-check");
+          } else if (moveResult.promotion) {
+            playSound("promote");
+          } else if (moveResult.flags.includes("k") || moveResult.flags.includes("q")) {
+            playSound("castle");
           } else if (moveResult.captured) {
             playSound("capture");
           } else {
@@ -1073,6 +1436,7 @@ function PlayOnlineContent() {
 
 
   const handleSquareClick = (square: Square) => {
+    if (onlinePreferences.moveMethod === "drag") return;
     if (!isMyTurnFn()) return;
     setArrows([]);
     setHighlightedSquares([]);
@@ -1084,7 +1448,7 @@ function PlayOnlineContent() {
     }
 
     if (selectedSquare && legalTargets.includes(square)) {
-      makeMove(selectedSquare, square);
+      makeMove(selectedSquare, square, 'q', false);
       return;
     }
 
@@ -1094,13 +1458,16 @@ function PlayOnlineContent() {
       const moves = game.moves({ square, verbose: true });
       setLegalTargets(moves.map(m => m.to as Square));
     } else {
+      if (selectedSquare) {
+        playSound("illegal");
+      }
       setSelectedSquare(null);
       setLegalTargets([]);
     }
   };
 
   const handleDragStart = (e: React.DragEvent, square: Square) => {
-    if (!isMyTurnFn()) {
+    if (onlinePreferences.moveMethod === "click" || !isMyTurnFn()) {
       e.preventDefault();
       return;
     }
@@ -1123,19 +1490,32 @@ function PlayOnlineContent() {
   const handleDrop = (e: React.DragEvent, square: Square) => {
     if (draggedSquare) {
       if (legalTargets.includes(square)) {
-        makeMove(draggedSquare, square);
+        makeMove(draggedSquare, square, 'q', true);
+      } else if (draggedSquare !== square) {
+        playSound("illegal");
       }
     }
     setDraggedSquare(null);
+    setDragOverSquare(null);
     setSelectedSquare(null);
     setLegalTargets([]);
   };
 
   useEffect(() => {
-    if (chatMessages.length > 0 && inGameTab !== "chat") {
-      setUnreadChat(true);
+    if (inGameTab === "chat") {
+      setUnreadChat(false);
+      lastSeenChatCountRef.current = chatMessages.length;
+      return;
     }
-  }, [chatMessages, inGameTab]);
+    if (chatMessages.length > lastSeenChatCountRef.current) {
+      const newMessages = chatMessages.slice(lastSeenChatCountRef.current);
+      lastSeenChatCountRef.current = chatMessages.length;
+      if (newMessages.some((m) => m.senderId !== userId)) {
+        setUnreadChat(true);
+        playSound("notify");
+      }
+    }
+  }, [chatMessages, inGameTab, userId, playSound]);
 
   const movesEndRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -1241,16 +1621,51 @@ function PlayOnlineContent() {
                           </p>
 
                           <div className="flex flex-col gap-3 w-full relative z-10">
-                            <button
-                              onClick={async () => {
-                                if (rematchOfferReceived) {
-                                  // Accept!
-                                  await joinFriendMatch(rematchOfferReceived);
-                                  router.push(`/play/online?matchId=${rematchOfferReceived}&invite=1`);
-                                } else {
+                            {rematchOfferReceived ? (
+                              <div className="flex flex-col gap-2 w-full">
+                                <div className="text-xs font-bold text-green-500">
+                                  Opponent wants to play again ({rematchOfferCountdown}s)
+                                </div>
+                                <div className="flex gap-2 w-full">
+                                  <button
+                                    onClick={async () => {
+                                      const offerId = rematchOfferReceived.newMatchId;
+                                      setRematchOfferReceived(null);
+                                      const res = await joinFriendMatch(offerId);
+                                      if (res && !res.success) {
+                                        toast.error(res.message || "Could not join rematch.");
+                                        return;
+                                      }
+                                      await sendRematchAccept(offerId);
+                                      router.push(`/play/online?matchId=${offerId}&invite=1`);
+                                    }}
+                                    className="pointer-events-auto flex-1 py-3 font-bold rounded-xl bg-green-600 hover:bg-green-500 text-white shadow-lg transition-all"
+                                  >
+                                    Accept ({rematchOfferCountdown}s)
+                                  </button>
+                                  <button
+                                    onClick={async () => {
+                                      await sendRematchDecline(rematchOfferReceived.newMatchId);
+                                    }}
+                                    className="pointer-events-auto flex-1 py-3 font-bold rounded-xl bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)] border border-[var(--border)] text-[var(--text-primary)] transition-all"
+                                  >
+                                    Decline
+                                  </button>
+                                </div>
+                                <div className="h-1 w-full bg-[var(--surface-alt)] rounded-full overflow-hidden">
+                                  <div
+                                    className="h-full bg-green-500 transition-all duration-1000 linear"
+                                    style={{ width: `${(rematchOfferCountdown / 10) * 100}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ) : (
+                              <button
+                                onClick={async () => {
                                   if (rematchSent) return;
+                                  rematchAbortedRef.current = false;
                                   setRematchSent(true);
-                                  // Create friend match (private) so it's guaranteed to be the same opponent
+                                  setRematchSentCountdown(10);
                                   const rematchPgn = gameState.initialFen
                                     ? `[Variant "From Position"]\n[FEN "${gameState.initialFen}"]\n[SetUp "1"]\n\n`
                                     : (gameState.variant && gameState.variant !== "standard" ? `[Variant "${gameState.variant}"]\n\n` : "");
@@ -1260,23 +1675,67 @@ function PlayOnlineContent() {
                                     gameState.variant || undefined,
                                     gameState.initialFen || undefined
                                   );
-                                  if (res.matchId) {
-                                    await sendRematchOffer(res.matchId);
-                                    router.push(`/play/online?matchId=${res.matchId}&invite=1`);
+                                  if (rematchAbortedRef.current) {
+                                    if (res.matchId) {
+                                      cancelOpenMatch(res.matchId).catch(() => {});
+                                    }
+                                    return;
                                   }
+                                  if ("error" in res && res.error) {
+                                    setRematchSent(false);
+                                    toast.error(res.message || "Cannot request play again right now.");
+                                    return;
+                                  }
+                                  if (res.matchId) {
+                                    myRematchMatchIdRef.current = res.matchId;
+                                    await sendRematchOffer(res.matchId, userId || undefined);
+                                    setRematchSentCountdown(10);
+                                  }
+                                }}
+                                disabled={rematchSent}
+                                className={`pointer-events-auto w-full py-[14px] font-bold rounded-xl shadow-[0_12px_28px_rgba(0,0,0,0.28)] transition-all duration-300 relative overflow-hidden group border border-white/10 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] ${
+                                  rematchSent ? "opacity-75 cursor-not-allowed" : "hover:scale-[1.02]"
+                                }`}
+                              >
+                                <span className="relative z-10 flex items-center justify-center gap-2 text-white">
+                                  <RotateCcw className={`w-[18px] h-[18px] ${rematchSent ? "animate-spin" : ""}`} strokeWidth={2.5} />
+                                  {rematchSent ? `Waiting for opponent... (${rematchSentCountdown}s)` : "Play Again"}
+                                </span>
+                              </button>
+                            )}
+                            <button
+                              onClick={async () => {
+                                if (isSearchingNext) return;
+                                setIsSearchingNext(true);
+                                try {
+                                  const pendingId = myRematchMatchIdRef.current;
+                                  if (pendingId) {
+                                    myRematchMatchIdRef.current = null;
+                                    setRematchSent(false);
+                                    await sendRematchCancel(pendingId).catch(() => {});
+                                    await cancelOpenMatch(pendingId).catch(() => {});
+                                  }
+                                  const result = await findOrCreateMatch(gameState.timeControl || selectedTimeControl);
+                                  if (result.error === "needs_onboarding") {
+                                    router.push("/onboarding");
+                                  } else if (result.error === "self_in_game" && result.matchId) {
+                                    toast.error("You are already in another active game.");
+                                    router.push(`/play/online?matchId=${result.matchId}`);
+                                  } else if (result.matchId) {
+                                    router.push(`/play/online?matchId=${result.matchId}`);
+                                  }
+                                } catch (err) {
+                                  console.error(err);
+                                  toast.error("Failed to find next match.");
+                                } finally {
+                                  setIsSearchingNext(false);
                                 }
                               }}
-                              disabled={rematchSent && !rematchOfferReceived}
-                              className={`pointer-events-auto w-full py-[14px] font-bold rounded-xl shadow-[0_12px_28px_rgba(0,0,0,0.28)] transition-all duration-300 relative overflow-hidden group border border-white/10 ${
-                                rematchOfferReceived
-                                  ? "bg-green-600 hover:bg-green-500 text-white"
-                                  : "bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] hover:scale-[1.02]"
-                              } ${rematchSent && !rematchOfferReceived ? "opacity-70 cursor-not-allowed hover:scale-100" : ""}`}
+                              disabled={isSearchingNext}
+                              className="pointer-events-auto w-full flex items-center justify-center gap-2 py-[12px] text-[14.5px] text-[var(--text-primary)] font-bold bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)] rounded-xl transition-colors border border-[var(--border)] disabled:opacity-60"
                             >
-                              <span className="relative z-10 flex items-center justify-center gap-2 text-white">
-                                <RotateCcw className="w-[18px] h-[18px]" strokeWidth={2.5} />
-                                {rematchOfferReceived ? "Accept Rematch" : (rematchSent ? "Waiting for opponent..." : "Rematch")}
-                              </span>
+                              <Zap className="w-4 h-4 text-[var(--cta-bg)]" />
+                              {isSearchingNext ? "Finding Next Match..." : "Next Match"}
                             </button>
                             <button
                               onClick={handleAnalyzeGame}
@@ -1300,9 +1759,34 @@ function PlayOnlineContent() {
                         
                         const isLightSquare = (logicalRow + logicalCol) % 2 === 0;
                         const isSelectedSquare = selectedSquare === square;
-                        const isLegalTarget = legalTargets.includes(square);
+                        const isLegalTarget = onlinePreferences.showLegalMoves && legalTargets.includes(square);
                         const isLastMoveSquare = displayLastMove?.from === square || displayLastMove?.to === square;
                         const isDraggedSquare = draggedSquare === square;
+                        const isDragOver = dragOverSquare === square;
+                        const squarePieceObj = game.get(square);
+                        const isKingInCheck = Boolean(
+                          matchId &&
+                          game.inCheck() &&
+                          squarePieceObj?.type === "k" &&
+                          squarePieceObj?.color === game.turn()
+                        );
+
+                        let slideDx = 0;
+                        let slideDy = 0;
+                        let isSlidingPiece = false;
+                        if (lastAnimatedMove) {
+                          if (lastAnimatedMove.to === square) {
+                            const fCoords = getSquareCoords(lastAnimatedMove.from, isBoardFlipped);
+                            slideDx = (fCoords.visCol - visColIndex) * 100;
+                            slideDy = (fCoords.visRow - visRowIndex) * 100;
+                            isSlidingPiece = true;
+                          } else if (lastAnimatedMove.rookTo === square && lastAnimatedMove.rookFrom) {
+                            const rCoords = getSquareCoords(lastAnimatedMove.rookFrom, isBoardFlipped);
+                            slideDx = (rCoords.visCol - visColIndex) * 100;
+                            slideDy = (rCoords.visRow - visRowIndex) * 100;
+                            isSlidingPiece = true;
+                          }
+                        }
 
                         return (
                           <div
@@ -1322,12 +1806,25 @@ function PlayOnlineContent() {
                               }
                               handleSquareClick(square);
                             }}
-                            onDragOver={(e) => e.preventDefault()}
+                            onDragOver={(e) => {
+                              if (!draggedSquare) return;
+                              e.preventDefault();
+                              if (dragOverSquare !== square) setDragOverSquare(square);
+                            }}
+                            onDragLeave={() => {
+                              if (dragOverSquare === square) setDragOverSquare(null);
+                            }}
                             onDrop={(e) => handleDrop(e, square)}
                             className="relative flex items-center justify-center cursor-pointer"
                             onMouseDown={(e) => handleBoardMouseDown(e, square)}
                             onMouseUp={(e) => handleBoardMouseUp(e, square)}
                           >
+                            {isDragOver && (
+                              <div className="absolute inset-0 ring-[3px] ring-white/85 bg-white/15 z-20 pointer-events-none" />
+                            )}
+                            {isKingInCheck && (
+                              <div className="absolute inset-0 bg-red-500/45 animate-pulse shadow-[inset_0_0_20px_rgba(239,68,68,0.75)] z-[5]" />
+                            )}
                             {isLastMoveSquare && (
                               <div className="absolute inset-[4%] rounded-[4px] bg-amber-300/30" />
                             )}
@@ -1359,12 +1856,23 @@ function PlayOnlineContent() {
                             )}
 
                             <div
-                              draggable={Boolean(pieceCode)}
+                              draggable={Boolean(pieceCode) && onlinePreferences.moveMethod !== "click"}
                               onDragStart={(e) => handleDragStart(e, square)}
-                              onDragEnd={() => setDraggedSquare(null)}
-                              className={`relative z-10 h-full w-full p-[2.75%] ${isDraggedSquare ? "opacity-30" : "opacity-100"}`}
+                              onDragEnd={() => {
+                                setDraggedSquare(null);
+                                setDragOverSquare(null);
+                              }}
+                              className={`relative ${isSlidingPiece ? "z-30" : "z-10"} h-full w-full p-[2.75%] transition-opacity duration-150 ${isDraggedSquare ? "opacity-30" : "opacity-100"}`}
                             >
-                              {getPieceIcon(pieceCode, pieceTheme)}
+                              {pieceCode && (
+                                <SlidingPiece
+                                  dxPercent={slideDx}
+                                  dyPercent={slideDy}
+                                  slideKey={lastAnimatedMove?.key ?? 0}
+                                >
+                                  {getPieceIcon(pieceCode, pieceTheme)}
+                                </SlidingPiece>
+                              )}
                             </div>
                           </div>
                         );
@@ -1507,13 +2015,20 @@ function PlayOnlineContent() {
                   {inGameTab === "moves" && <div className="absolute bottom-0 left-0 w-full h-[3px] bg-[var(--text-primary)]"></div>}
                 </button>
                 <button
-                  onClick={() => setInGameTab("chat")}
+                  onClick={() => {
+                    setInGameTab("chat");
+                    setUnreadChat(false);
+                    lastSeenChatCountRef.current = chatMessages.length;
+                  }}
                   className={`flex-1 py-3 px-2 flex flex-col items-center justify-center transition-colors relative ${inGameTab === "chat" ? "text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"}`}
                 >
                   <MessageSquare size={18} className="mb-1" />
                   <span className="text-xs font-semibold">Chat</span>
-                  {unreadChat && inGameTab !== "chat" && (
-                    <div className="absolute top-2 right-4 w-2 h-2 bg-red-500 rounded-full" />
+                  {inGameTab !== "chat" && (opponentChatRequested || unreadChat) && (
+                    <span className="absolute top-2 right-4 flex h-2.5 w-2.5" aria-label="Unread chat notification">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75" />
+                      <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-red-500" />
+                    </span>
                   )}
                   {inGameTab === "chat" && <div className="absolute bottom-0 left-0 w-full h-[3px] bg-[var(--text-primary)]"></div>}
                 </button>
@@ -1589,6 +2104,7 @@ function PlayOnlineContent() {
                         onClick={() => {
                           if (showResignConfirm) {
                             const opponentId = userId === gameState.whitePlayerId ? gameState.blackPlayerId : gameState.whitePlayerId;
+                            playSound("game-end");
                             sendGameOver('finished', opponentId, 'by Resignation', game.pgn());
                             syncGameState(matchId!, game.pgn(), 'finished', opponentId);
                             setShowResignConfirm(false);
@@ -1799,6 +2315,19 @@ function PlayOnlineContent() {
                     </div>
                   ) : (
                     <>
+                      {activeSelfMatchId && (
+                        <div className="mb-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 flex items-center justify-between gap-3">
+                          <span className="text-xs font-semibold text-amber-500">
+                            You already have an active game in progress.
+                          </span>
+                          <button
+                            onClick={() => router.push(`/play/online?matchId=${activeSelfMatchId}`)}
+                            className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold shrink-0 transition-colors"
+                          >
+                            Rejoin
+                          </button>
+                        </div>
+                      )}
                       {/* Time Controls Selector container */}
                   <div className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-4 mb-4">
                     
@@ -1901,6 +2430,13 @@ function PlayOnlineContent() {
                         const result = await findOrCreateMatch(selectedTimeControl);
                         if (result.error === "needs_onboarding") {
                           router.push("/onboarding");
+                        } else if (result.error === "self_in_game" && result.matchId) {
+                          toast.error("You are already in another active game.", {
+                            action: {
+                              label: "Rejoin",
+                              onClick: () => router.push(`/play/online?matchId=${result.matchId}`),
+                            },
+                          });
                         } else if (result.matchId) {
                           router.push(`/play/online?matchId=${result.matchId}`);
                         }
@@ -2014,7 +2550,9 @@ function PlayOnlineContent() {
             )}
             {!isInGame && activeTab === "players" && (
               <PlayersTab 
-                currentUserId={userId} 
+                currentUserId={userId}
+                initialSocialData={socialSnapshot}
+                onSocialDataLoaded={setSocialSnapshot}
                 onInviteFriend={async (friend) => {
                   try {
                     let initialPgn = "";
@@ -2024,19 +2562,36 @@ function PlayOnlineContent() {
                       initialPgn = `[Variant "${selectedVariant}"]\n\n`;
                     }
 
-                    // Create an invite-only match
+                    // Create an invite-only match (checking if self or friend is already in another game)
                     const { createFriendMatch } = await import('@/app/actions/match');
                     const result = await createFriendMatch(
                       initialPgn,
                       selectedTimeControl,
                       selectedVariant,
-                      selectedVariant === "custom" ? customFen : undefined
+                      selectedVariant === "custom" ? customFen : undefined,
+                      friend.id
                     );
+
+                    if ("error" in result && result.error) {
+                      if (result.error === "opponent_in_game") {
+                        toast.error(`${friend.username} is already in another game.`);
+                      } else if (result.error === "self_in_game" && result.activeMatchId) {
+                        toast.error("You are already in another active game.", {
+                          action: {
+                            label: "Rejoin",
+                            onClick: () => router.push(`/play/online?matchId=${result.activeMatchId}`),
+                          },
+                        });
+                      } else {
+                        toast.error(result.message || "Could not create invite.");
+                      }
+                      return;
+                    }
                     
                     const supabase = createSupabaseBrowserClient();
                     const senderProfile = myProfile ?? (await supabase.from('profiles').select('username, rating').eq('id', userId).single()).data;
 
-                    if (senderProfile) {
+                    if (senderProfile && result.matchId) {
                       const channel = supabase.channel(`invites:${friend.id}`);
                       channel.subscribe(async (status: any) => {
                         if (status === 'SUBSCRIBED') {
@@ -2058,9 +2613,12 @@ function PlayOnlineContent() {
                     }
                     
                     // Redirect myself to the match
-                    router.push(`/play/online?matchId=${result.matchId}`);
+                    if (result.matchId) {
+                      router.push(`/play/online?matchId=${result.matchId}`);
+                    }
                   } catch (err) {
                     console.error("Failed to invite friend", err);
+                    toast.error("Failed to invite friend.");
                   }
                 }} 
               />
