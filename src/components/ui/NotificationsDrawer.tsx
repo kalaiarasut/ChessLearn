@@ -200,7 +200,7 @@ export function NotificationsDrawer({ isOpen, onClose, notifications = [], onMar
             <div className="p-4 border-t border-[var(--border)] bg-[var(--surface-alt)]">
               <button 
                 onClick={onMarkAllRead}
-                className="w-full py-2.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-bg-hover)] text-white font-medium text-sm transition-colors shadow-sm"
+                className="w-full py-2.5 rounded-lg bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] font-medium text-sm transition-colors shadow-sm"
               >
                 Mark all as read
               </button>

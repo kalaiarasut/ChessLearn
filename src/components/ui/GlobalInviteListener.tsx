@@ -201,7 +201,7 @@ export default function GlobalInviteListener() {
                 </button>
                 <button
                   onClick={handleAccept}
-                  className="flex-1 py-2.5 rounded-xl bg-[var(--cta-bg)] hover:brightness-110 text-white font-bold transition-colors flex items-center justify-center gap-2"
+                  className="flex-1 py-2.5 rounded-xl bg-[var(--cta-bg)] hover:brightness-110 text-[var(--cta-text)] font-bold transition-colors flex items-center justify-center gap-2"
                 >
                   <Play className="w-4 h-4 fill-white" />
                   Accept ({timeLeft}s)

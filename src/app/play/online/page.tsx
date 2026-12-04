@@ -4,7 +4,7 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import Navbar from "@/components/ui/Navbar";
 import { Chess, type Square } from "chess.js";
 import { 
-  Rocket, Zap, Clock, Sun, Settings, ArrowLeft, Moon, LayoutGrid, Users, Handshake, Bot, Info, ChevronDown, ChevronUp, Bomb, Swords, Flag, User, SignalHigh, SkipBack, SkipForward, ChevronLeft, ChevronRight, MessageSquare, Palette, Gamepad2, Volume2, Monitor, Shield, Crown, RotateCcw, LineChart
+  Rocket, Zap, Clock, Sun, Settings, ArrowLeft, Moon, LayoutGrid, Users, Handshake, Bot, Info, ChevronDown, ChevronUp, Bomb, Swords, Flag, User, SkipBack, SkipForward, ChevronLeft, ChevronRight, MessageSquare, Palette, Gamepad2, Volume2, Monitor, Shield, Crown, RotateCcw, LineChart, Video, VideoOff, Mic, MicOff
 } from "lucide-react";
 import themeManifest from "@/data/themeManifest.json";
 import { useTheme } from "@/lib/theme-context";
@@ -16,6 +16,9 @@ import Link from "next/link";
 import { generateChess960BackRank } from "../computer/page";
 import { useSearchParams, useRouter } from "next/navigation";
 import { useRealtimeMatch } from "@/hooks/useRealtimeMatch";
+import { useMatchMediaRTC } from "@/hooks/useMatchMediaRTC";
+import { PingIndicator } from "@/components/play/PingIndicator";
+import { FaceVideoBox } from "@/components/play/FaceVideoBox";
 import { findOrCreateMatch, createFriendMatch, joinFriendMatch, syncGameState, setChatStatus, cancelOpenMatch } from "@/app/actions/match";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { DEFAULT_CLIENT_PREFERENCES, loadClientPreferences, saveClientPreferences } from "@/lib/client-preferences";
@@ -317,7 +320,8 @@ function PlayOnlineContent() {
 
   const { 
     gameState, isLoading: isMatchLoading, error: matchError, sendMove, sendGameOver, sendChatStatus,
-    chatMessages, sendChatMessage, drawOfferReceived, setDrawOfferReceived, sendDrawOffer, declineDrawOffer,
+    chatMessages, sendChatMessage, myPingMs, opponentPingMs,
+    drawOfferReceived, setDrawOfferReceived, sendDrawOffer, declineDrawOffer,
     rematchOfferReceived, setRematchOfferReceived, rematchAcceptedMatchId, setRematchAcceptedMatchId,
     rematchDeclined, setRematchDeclined, sendRematchOffer, sendRematchAccept, sendRematchDecline, sendRematchCancel
   } = useRealtimeMatch(matchId, userId);
@@ -872,6 +876,53 @@ function PlayOnlineContent() {
   const [inGameTab, setInGameTab] = useState<"moves" | "chat" | "info">("moves");
   const [unreadChat, setUnreadChat] = useState(false);
   const lastSeenChatCountRef = useRef(0);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const opponentId = userId
+    ? (userId === gameState.whitePlayerId ? gameState.blackPlayerId : gameState.whitePlayerId)
+    : null;
+  const rtcActive = isInGame && gameState.status !== "finished" && gameState.status !== "abandoned";
+  const {
+    isVideoOn,
+    isAudioOn,
+    localStream,
+    remoteStream,
+    opponentMedia,
+    rtcConnectionState,
+    toggleVideo,
+    toggleAudio,
+  } = useMatchMediaRTC({
+    matchId,
+    userId,
+    opponentId,
+    active: rtcActive,
+  });
+
+  const showFaceBoxes = isInGame && (isVideoOn || opponentMedia.video);
+
+  useEffect(() => {
+    const audioEl = remoteAudioRef.current;
+    if (!audioEl) return;
+    if (remoteStream && remoteStream.getAudioTracks().length > 0) {
+      audioEl.srcObject = remoteStream;
+      audioEl.play().catch(() => {});
+    } else {
+      audioEl.srcObject = null;
+    }
+  }, [remoteStream]);
+
+  // Lock page viewport scroll inside an active match
+  useEffect(() => {
+    if (!isInGame) return;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    const prevBodyOverflow = document.body.style.overflow;
+    document.documentElement.style.overflow = "hidden";
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      document.body.style.overflow = prevBodyOverflow;
+    };
+  }, [isInGame]);
 
   // Track whether this is a friend invite match (invite_only → in_progress)
   // Detected via URL param (set by acceptor) or by seeing invite_only status (set by inviter)
@@ -1525,16 +1576,71 @@ function PlayOnlineContent() {
   }, [game.history().length, inGameTab]);
 
   return (
-    <main className={`min-h-screen bg-[var(--bg)] transition-colors duration-700 font-sans flex flex-col items-center overflow-x-hidden ${isInGame ? 'overflow-hidden' : ''}`}>
+    <main className={`${isInGame ? 'h-[100dvh] max-h-[100dvh] overflow-hidden' : 'min-h-screen overflow-x-hidden'} bg-[var(--bg)] transition-colors duration-700 font-sans flex flex-col items-center`}>
       {!isInGame && <Navbar />}
+      {isInGame && <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />}
       
-      <div className={`flex-1 w-full max-w-[1536px] flex flex-col lg:flex-row items-stretch justify-center px-4 gap-6 lg:gap-12 transition-all duration-700 ${isInGame ? 'pt-4 pb-4 h-screen' : 'lg:items-start pt-24 pb-12'}`}>
+      <div className={`flex-1 w-full max-w-[1536px] flex flex-col lg:flex-row items-stretch justify-center px-3 sm:px-4 transition-all duration-700 ${isInGame ? 'pt-2 pb-2 lg:pt-4 lg:pb-4 h-full min-h-0 overflow-hidden gap-2 lg:gap-6 xl:gap-10' : 'gap-6 lg:gap-12 lg:items-start pt-24 pb-12'}`}>
         
-        {/* Left Side: The Board */}
-        <div className={`w-full lg:w-[60%] flex-1 flex flex-col items-center relative transition-all duration-700 ${isInGame ? 'justify-start lg:items-center' : 'justify-center lg:items-start lg:justify-end bg-[var(--bg-alt)] p-2 sm:p-4 lg:p-0 rounded-2xl border lg:border-none border-[var(--border)] lg:bg-transparent'}`}>
-          <div className={`flex flex-col items-center justify-start w-full relative shrink-0 transition-all duration-700 ${isInGame ? 'max-w-[100%] sm:max-w-[90%] lg:max-w-[min(720px,calc(100vh-100px))] lg:mx-auto lg:mt-0' : 'max-w-[100%] sm:max-w-[95%] lg:max-w-[70%] lg:min-w-[500px] lg:ml-auto lg:mr-16 lg:mt-12 h-[75vh] max-h-[640px]'}`}>
+        {/* Left Side: Face Boxes (optional) + Board */}
+        <div className={`w-full flex-1 flex flex-col items-center relative transition-all duration-700 ${isInGame ? 'lg:w-auto lg:pr-14 justify-center lg:items-center min-h-0' : 'lg:w-[60%] justify-center lg:items-start lg:justify-end bg-[var(--bg-alt)] p-2 sm:p-4 lg:p-0 rounded-2xl border lg:border-none border-[var(--border)] lg:bg-transparent'}`}>
+          <div className={`w-full flex flex-col lg:flex-row items-center justify-center transition-all duration-500 ${isInGame && showFaceBoxes ? 'lg:gap-3 xl:gap-5' : ''}`}>
+            {isInGame && showFaceBoxes && (
+              <div className="hidden lg:flex flex-col justify-between w-[152px] xl:w-[188px] 2xl:w-[208px] shrink-0 self-stretch py-1 animate-in fade-in slide-in-from-left-4 duration-500">
+                <FaceVideoBox
+                  testId="opponent-face-box"
+                  stream={remoteStream}
+                  videoEnabled={opponentMedia.video}
+                  audioEnabled={opponentMedia.audio}
+                  name={opponentProfile?.username ?? "Opponent"}
+                />
+                <FaceVideoBox
+                  testId="self-face-box"
+                  stream={localStream}
+                  videoEnabled={isVideoOn}
+                  audioEnabled={isAudioOn}
+                  name={myProfile?.username ?? "You"}
+                  mirrored
+                  isSelf
+                />
+              </div>
+            )}
+
+            {isInGame && showFaceBoxes && (
+              <div className="grid grid-cols-2 gap-2 w-full max-w-[min(92vw,34dvh)] mb-1.5 lg:hidden shrink-0">
+                <FaceVideoBox
+                  testId="opponent-face-box-mobile"
+                  stream={remoteStream}
+                  videoEnabled={opponentMedia.video}
+                  audioEnabled={opponentMedia.audio}
+                  name={opponentProfile?.username ?? "Opponent"}
+                />
+                <FaceVideoBox
+                  testId="self-face-box-mobile"
+                  stream={localStream}
+                  videoEnabled={isVideoOn}
+                  audioEnabled={isAudioOn}
+                  name={myProfile?.username ?? "You"}
+                  mirrored
+                  isSelf
+                />
+              </div>
+            )}
+
+          <div
+            data-testid="board-column"
+            data-face-boxes={showFaceBoxes ? "on" : "off"}
+            data-rtc-state={rtcConnectionState}
+            className={`flex flex-col items-center justify-start w-full relative shrink-0 transition-all duration-700 ${
+              isInGame
+                ? showFaceBoxes
+                  ? 'max-w-[min(92vw,34dvh)] sm:max-w-[min(86vw,38dvh)] lg:w-[min(390px,calc(100dvh-140px))] lg:max-w-[min(390px,calc(100dvh-140px))] xl:w-[min(500px,calc(100dvh-140px))] xl:max-w-[min(500px,calc(100dvh-140px))] 2xl:w-[min(600px,calc(100dvh-140px))] 2xl:max-w-[min(600px,calc(100dvh-140px))] lg:mt-0'
+                  : 'max-w-[min(92vw,42dvh)] sm:max-w-[min(88vw,46dvh)] lg:w-[min(660px,calc(100dvh-140px))] lg:max-w-[min(660px,calc(100dvh-140px))] lg:mx-auto lg:mt-0'
+                : 'max-w-[100%] sm:max-w-[95%] lg:max-w-[70%] lg:min-w-[500px] lg:ml-auto lg:mr-16 lg:mt-12 h-[75vh] max-h-[640px]'
+            }`}
+          >
             
-            <div className="w-full lg:w-auto flex justify-end lg:absolute lg:-top-2 lg:-right-[52px] flex-row lg:flex-col gap-2 sm:gap-3 z-50 mb-2 lg:mb-0 px-1 lg:px-0 items-center">
+            <div className="w-full lg:w-auto flex justify-end lg:absolute lg:-top-2 lg:-right-[52px] flex-row lg:flex-col gap-2 sm:gap-3 z-50 mb-1.5 lg:mb-0 px-1 lg:px-0 items-center">
               <button
                 onClick={() => setIsSettingsOpen(true)}
                 className="p-2.5 rounded-full bg-[var(--surface-alt)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-all border border-[var(--border)] shadow-lg flex items-center justify-center"
@@ -1550,6 +1656,38 @@ function PlayOnlineContent() {
                 <ArrowLeft className="w-[14px] h-[14px] -ml-1" />
                 <ArrowLeft className="w-[14px] h-[14px] -mr-1 rotate-180" />
               </button>
+              {isInGame && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="toggle-camera-btn"
+                    onClick={toggleVideo}
+                    aria-pressed={isVideoOn}
+                    className={`p-2.5 rounded-full transition-all border shadow-lg flex items-center justify-center ${
+                      isVideoOn
+                        ? "bg-emerald-500/20 text-emerald-500 border-emerald-500/40 hover:bg-emerald-500/30"
+                        : "bg-[var(--surface-alt)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] border-[var(--border)]"
+                    }`}
+                    title={isVideoOn ? "Turn Camera Off" : "Turn Camera On"}
+                  >
+                    {isVideoOn ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="toggle-mic-btn"
+                    onClick={toggleAudio}
+                    aria-pressed={isAudioOn}
+                    className={`p-2.5 rounded-full transition-all border shadow-lg flex items-center justify-center ${
+                      isAudioOn
+                        ? "bg-emerald-500/20 text-emerald-500 border-emerald-500/40 hover:bg-emerald-500/30"
+                        : "bg-[var(--surface-alt)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] border-[var(--border)]"
+                    }`}
+                    title={isAudioOn ? "Mute Mic" : "Turn Mic On"}
+                  >
+                    {isAudioOn ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
+                  </button>
+                </>
+              )}
             </div>
 
             <div className={`w-full flex flex-col relative ${isInGame ? 'justify-start gap-0' : 'h-full justify-center gap-1.5'}`}>
@@ -1567,7 +1705,18 @@ function PlayOnlineContent() {
                           {opponentProfile?.username ?? "Opponent"}
                         </span>
                         <span className="text-[11px] text-[var(--text-muted)] font-semibold">{opponentProfile ? `(${opponentProfile.rating})` : ""}</span>
-                        <SignalHigh className={`w-3.5 h-3.5 ${gameState.opponentOnline ? "text-green-500" : "text-amber-500"}`} />
+                        <PingIndicator
+                          pingMs={opponentPingMs}
+                          online={gameState.opponentOnline}
+                          label={opponentProfile?.username ?? "Opponent"}
+                          tooltipPlacement="bottom"
+                          testId="opponent-ping-indicator"
+                        />
+                        {opponentMedia.audio && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 border border-emerald-500/25 text-[10px] font-semibold" title="Opponent microphone is live">
+                            <Mic className="w-2.5 h-2.5" />
+                          </span>
+                        )}
                         {gameState.status === 'in_progress' && !gameState.opponentOnline && abandonTimer !== null && (
                           <span className="ml-1 text-[10px] font-semibold text-amber-500">
                             {abandonTimer > 0 ? `Offline (${abandonTimer}s)` : "Disconnected"}
@@ -1585,7 +1734,7 @@ function PlayOnlineContent() {
                             syncGameState(matchId, game.pgn(), 'abandoned', userId);
                           }
                         }}
-                        className="px-2.5 py-1 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-white text-[11px] font-bold rounded-md transition-colors"
+                        className="px-2.5 py-1 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] text-[11px] font-bold rounded-md transition-colors"
                       >
                         Claim Win
                       </button>
@@ -1693,11 +1842,11 @@ function PlayOnlineContent() {
                                   }
                                 }}
                                 disabled={rematchSent}
-                                className={`pointer-events-auto w-full py-[14px] font-bold rounded-xl shadow-[0_12px_28px_rgba(0,0,0,0.28)] transition-all duration-300 relative overflow-hidden group border border-white/10 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] ${
+                                className={`pointer-events-auto w-full py-[14px] font-bold rounded-xl shadow-[0_12px_28px_rgba(0,0,0,0.28)] transition-all duration-300 relative overflow-hidden group border border-[var(--border)] bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] ${
                                   rematchSent ? "opacity-75 cursor-not-allowed" : "hover:scale-[1.02]"
                                 }`}
                               >
-                                <span className="relative z-10 flex items-center justify-center gap-2 text-white">
+                                <span className="relative z-10 flex items-center justify-center gap-2 text-[var(--cta-text)]">
                                   <RotateCcw className={`w-[18px] h-[18px] ${rematchSent ? "animate-spin" : ""}`} strokeWidth={2.5} />
                                   {rematchSent ? `Waiting for opponent... (${rematchSentCountdown}s)` : "Play Again"}
                                 </span>
@@ -1944,7 +2093,7 @@ function PlayOnlineContent() {
                 <div className="w-full flex items-center justify-between bg-[var(--surface)] px-2.5 py-1.5 rounded-b-xl rounded-t-none border border-[var(--border)] border-t-0 animate-in fade-in slide-in-from-bottom-2 duration-500">
                   <div className="flex items-center gap-2">
                     <div className="w-8 h-8 rounded-lg bg-gradient-to-b from-[var(--cta-bg)] to-[var(--cta-hover)] border border-[var(--border)] flex items-center justify-center shrink-0 shadow-inner">
-                      <User className="w-4 h-4 text-white" />
+                      <User className="w-4 h-4 text-[var(--cta-text)]" />
                     </div>
                     <div className="flex flex-col">
                       <div className="flex items-center gap-1.5">
@@ -1952,7 +2101,18 @@ function PlayOnlineContent() {
                           {myProfile?.username ?? "You"}
                         </span>
                         <span className="text-[11px] text-[var(--text-muted)] font-semibold">{myProfile ? `(${myProfile.rating})` : ""}</span>
-                        <SignalHigh className="w-3.5 h-3.5 text-green-500" />
+                        <PingIndicator
+                          pingMs={myPingMs}
+                          online={true}
+                          label={myProfile?.username ?? "You"}
+                          tooltipPlacement="top"
+                          testId="my-ping-indicator"
+                        />
+                        {isAudioOn && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 border border-emerald-500/25 text-[10px] font-semibold" title="Your microphone is live">
+                            <Mic className="w-2.5 h-2.5" />
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1970,10 +2130,11 @@ function PlayOnlineContent() {
 
             </div>
           </div>
+          </div>
         </div>
 
         {/* Right Side: Panel */}
-        <div className={`w-full bg-[var(--surface-alt)] lg:bg-[var(--surface)] border border-[var(--border)] rounded-2xl shadow-xl flex flex-col shrink-0 transition-all duration-700 ${isInGame ? 'lg:w-[540px] mt-0 lg:h-[calc(100vh-100px)] lg:max-h-[720px] overflow-hidden' : 'lg:w-[650px] mt-4 lg:mt-0 overflow-hidden'}`}>
+        <div className={`w-full bg-[var(--surface-alt)] lg:bg-[var(--surface)] border border-[var(--border)] rounded-2xl shadow-xl flex flex-col transition-all duration-700 overflow-hidden ${isInGame ? 'flex-1 min-h-0 lg:flex-none lg:w-[360px] xl:w-[440px] 2xl:w-[500px] mt-0 lg:h-[calc(100dvh-2rem)] lg:max-h-[760px]' : 'shrink-0 lg:w-[650px] mt-4 lg:mt-0'}`}>
           
           {/* Header Tabs — lobby vs in-game */}
           <div className="flex border-b border-[var(--border)] bg-[var(--surface-alt)]">
@@ -2137,7 +2298,7 @@ function PlayOnlineContent() {
                     <p className="text-[var(--text-secondary)] text-sm">Chat is locked by default. Send a request to start chatting.</p>
                     <button
                       onClick={handleRequestChat}
-                      className="px-5 py-2 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-white rounded-xl font-bold text-sm transition-colors"
+                      className="px-5 py-2 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] rounded-xl font-bold text-sm transition-colors"
                     >Request Chat</button>
                   </div>
                 )}
@@ -2154,7 +2315,7 @@ function PlayOnlineContent() {
                     <MessageSquare className="w-10 h-10 text-[var(--cta-bg)]" />
                     <p className="text-[var(--text-primary)] font-semibold text-sm">Opponent wants to chat</p>
                     <div className="flex gap-3">
-                      <button onClick={handleAcceptChat} className="px-5 py-2 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-white rounded-xl font-bold text-sm transition-colors">Accept</button>
+                      <button onClick={handleAcceptChat} className="px-5 py-2 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] rounded-xl font-bold text-sm transition-colors">Accept</button>
                       <button onClick={() => { sendChatStatus("disabled"); setChatStatus(matchId!, "disabled" as any); }} className="px-5 py-2 bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)] border border-[var(--border)] text-[var(--text-secondary)] rounded-xl font-bold text-sm transition-colors">Decline</button>
                     </div>
                   </div>
@@ -2175,7 +2336,7 @@ function PlayOnlineContent() {
                           <div key={i} className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
                             <div className={`max-w-[75%] px-3 py-1.5 rounded-2xl text-[13px] leading-snug ${
                               isMe
-                                ? 'bg-[var(--cta-bg)] text-white rounded-br-sm'
+                                ? 'bg-[var(--cta-bg)] text-[var(--cta-text)] rounded-br-sm'
                                 : 'bg-[var(--surface-alt)] text-[var(--text-primary)] border border-[var(--border)] rounded-bl-sm'
                             }`}>
                               {msg.text}
@@ -2196,7 +2357,7 @@ function PlayOnlineContent() {
                       <button
                         onClick={handleSendChat}
                         disabled={!chatInput.trim()}
-                        className="px-3 py-1.5 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] disabled:opacity-40 text-white rounded-xl text-[13px] font-bold transition-colors"
+                        className="px-3 py-1.5 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] disabled:opacity-40 text-[var(--cta-text)] rounded-xl text-[13px] font-bold transition-colors"
                       >Send</button>
                     </div>
                   </>
@@ -2234,7 +2395,7 @@ function PlayOnlineContent() {
                   {matchId ? (
                     <div className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 mb-4 flex flex-col items-center justify-center flex-1">
                       <div className="w-16 h-16 rounded-full bg-[var(--cta-bg)] flex items-center justify-center mb-4">
-                        <Handshake className="w-8 h-8 text-white" />
+                        <Handshake className="w-8 h-8 text-[var(--cta-text)]" />
                       </div>
                       <h2 className="text-xl font-bold text-[var(--text-primary)] mb-2">
                         {gameState.status === 'invite_only' ? 'Invite a Friend' : 'Match Found!'}
@@ -2264,7 +2425,7 @@ function PlayOnlineContent() {
                                   syncGameState(matchId, game.pgn(), 'finished', opponentId);
                                 }
                               }}
-                              className="flex-1 py-3 bg-[var(--error-bg)] hover:bg-[#ff5555] border border-[var(--error-border)] rounded-xl font-bold text-white transition-colors">
+                              className="flex-1 py-3 bg-[var(--error-bg)] hover:bg-[#dc2626] border border-[var(--error-border)] rounded-xl font-bold text-[var(--error-text)] hover:text-white transition-colors">
                               Resign
                             </button>
                           </div>
@@ -2294,7 +2455,7 @@ function PlayOnlineContent() {
                                 syncGameState(matchId, game.pgn(), 'abandoned', userId);
                               }
                             }}
-                            className="px-3 py-1 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-white text-xs font-bold rounded transition-colors"
+                            className="px-3 py-1 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] text-xs font-bold rounded transition-colors"
                           >
                             Claim Win
                           </button>
@@ -2337,9 +2498,9 @@ function PlayOnlineContent() {
                         <span className="text-[var(--text-primary)] font-bold text-lg">Rated</span>
                         <button 
                           onClick={() => setIsRated(!isRated)}
-                          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${isRated ? 'bg-[var(--cta-bg)]' : 'bg-gray-300 dark:bg-gray-600'}`}
+                          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${isRated ? 'bg-[var(--cta-bg)]' : 'bg-gray-300 dark:bg-zinc-700'}`}
                         >
-                          <span className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${isRated ? 'translate-x-6' : 'translate-x-1'}`} />
+                          <span className={`inline-block h-4 w-4 transform rounded-full shadow-sm transition-transform ${isRated ? 'translate-x-6 bg-[var(--cta-text)]' : 'translate-x-1 bg-white'}`} />
                         </button>
                       </div>
 
@@ -2447,7 +2608,7 @@ function PlayOnlineContent() {
                       }
                     }}
                     disabled={isSearching || !!matchId}
-                    className={`w-full text-white text-[28px] font-[900] py-4 rounded-xl transition-all tracking-wide ${isSearching || matchId ? 'bg-gray-500 cursor-not-allowed opacity-70' : 'bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] shadow-[0_6px_0_var(--cta-shadow)] active:translate-y-[6px] active:shadow-none'}`}
+                    className={`w-full text-[28px] font-[900] py-4 rounded-xl transition-all tracking-wide ${isSearching || matchId ? 'bg-gray-500 text-white cursor-not-allowed opacity-70' : 'bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] shadow-[0_6px_0_var(--cta-shadow)] active:translate-y-[6px] active:shadow-none'}`}
                   >
                     {isSearching ? "Searching..." : matchId ? "In Game" : "Play"}
                   </button>
@@ -2807,7 +2968,7 @@ function PlayOnlineContent() {
                 setDrawOfferReceived(false);
                 await syncGameState(matchId!, game.pgn(), 'finished', null);
               }} 
-              className="flex-1 py-2 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-white rounded-lg font-bold text-sm transition-colors"
+              className="flex-1 py-2 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] rounded-lg font-bold text-sm transition-colors"
             >
               Accept
             </button>

@@ -56,12 +56,15 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
   const [rematchDeclined, setRematchDeclined] = useState(false);
   const [gameState, setGameState] = useState<RealtimeMatchState>(INITIAL_GAME_STATE);
   const [chatMessages, setChatMessages] = useState<{ senderId: string; text: string; timestamp: number }[]>([]);
+  const [myPingMs, setMyPingMs] = useState<number | null>(null);
+  const [opponentPingMs, setOpponentPingMs] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState(Boolean(matchId));
   const [error, setError] = useState<string | null>(null);
 
   const supabase = createSupabaseBrowserClient();
   const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
   const currentUserIdRef = useRef(currentUserId);
+  const myPingMsRef = useRef<number | null>(null);
   currentUserIdRef.current = currentUserId;
 
   // Reset per-match transient state and fetch initial match state whenever matchId changes
@@ -118,13 +121,18 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
 
   // Set up Realtime subscriptions (presence, broadcast, postgres_changes)
   useEffect(() => {
-    if (!matchId) return;
+    if (!matchId) {
+      setMyPingMs(null);
+      setOpponentPingMs(null);
+      myPingMsRef.current = null;
+      return;
+    }
 
     const presenceKey = currentUserId || `anon-${Math.random().toString(36).slice(2, 8)}`;
     const channel = supabase.channel(`match:${matchId}`, {
       config: {
         presence: { key: presenceKey },
-        broadcast: { self: false },
+        broadcast: { self: false, ack: true },
       },
     });
 
@@ -202,6 +210,12 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
           ]);
         }
       })
+      .on("broadcast", { event: "ping_probe" }, ({ payload }: any) => {
+        const myId = currentUserIdRef.current;
+        if (payload?.senderId && payload.senderId !== myId && typeof payload.pingMs === "number") {
+          setOpponentPingMs(payload.pingMs);
+        }
+      })
       .on(
         "postgres_changes",
         {
@@ -249,17 +263,62 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
             };
           });
         }
-      )
-      .subscribe(async (status: any) => {
+      );
+
+    let pingInterval: ReturnType<typeof setInterval> | null = null;
+    let initialPingTimeout: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const measureAndSharePing = async () => {
+      if (cancelled || channelRef.current !== channel || channel.state !== "joined") return;
+      const uid = currentUserIdRef.current;
+      const t0 = performance.now();
+      try {
+        const status = await channel.send({
+          type: "broadcast",
+          event: "ping_probe",
+          payload: {
+            senderId: uid,
+            pingMs: myPingMsRef.current,
+          },
+        });
+        if (!cancelled && status === "ok") {
+          const rtt = Math.max(1, Math.round(performance.now() - t0));
+          const hadNoPing = myPingMsRef.current === null;
+          myPingMsRef.current = rtt;
+          setMyPingMs(rtt);
+          if (hadNoPing) {
+            channel.send({
+              type: "broadcast",
+              event: "ping_probe",
+              payload: { senderId: uid, pingMs: rtt },
+            }).catch(() => {});
+          }
+        }
+      } catch {
+        // ignore transient realtime probe failure
+      }
+    };
+
+    channel.subscribe(async (status: any) => {
         if (status === "SUBSCRIBED") {
           const uid = currentUserIdRef.current || (await supabase.auth.getUser()).data?.user?.id;
           if (uid) {
             await channel.track({ user_id: uid });
           }
+          initialPingTimeout = setTimeout(() => {
+            measureAndSharePing();
+          }, 250);
+          pingInterval = setInterval(() => {
+            measureAndSharePing();
+          }, 4000);
         }
       });
 
     return () => {
+      cancelled = true;
+      if (initialPingTimeout) clearTimeout(initialPingTimeout);
+      if (pingInterval) clearInterval(pingInterval);
       if (channelRef.current === channel) {
         channelRef.current = null;
       }
@@ -374,6 +433,8 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
     sendChatStatus,
     chatMessages,
     sendChatMessage,
+    myPingMs,
+    opponentPingMs,
     drawOfferReceived,
     setDrawOfferReceived,
     sendDrawOffer,

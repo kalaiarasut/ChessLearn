@@ -106,13 +106,13 @@ export default function GamesHistory({ userId }: GamesHistoryProps) {
           <div className="bg-[var(--surface-alt)] flex rounded-md overflow-hidden border border-[var(--border)]">
             <button 
               onClick={() => setView("list")} 
-              className={`p-1.5 transition-colors ${view === "list" ? "bg-[var(--cta-bg)] text-white" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"}`}
+              className={`p-1.5 transition-colors ${view === "list" ? "bg-[var(--cta-bg)] text-[var(--cta-text)]" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"}`}
             >
               <List size={16} />
             </button>
             <button 
               onClick={() => setView("grid")} 
-              className={`p-1.5 transition-colors ${view === "grid" ? "bg-[var(--cta-bg)] text-white" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"}`}
+              className={`p-1.5 transition-colors ${view === "grid" ? "bg-[var(--cta-bg)] text-[var(--cta-text)]" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"}`}
             >
               <LayoutGrid size={16} />
             </button>

@@ -319,7 +319,7 @@ export default function PlayersTab({
                   <button
                     onClick={() => handleAcceptRequest(req.user_id)}
                     disabled={acceptingFriendId === req.user_id}
-                    className="p-2 rounded-lg bg-[var(--cta-bg)] hover:brightness-110 transition-colors text-white disabled:opacity-50"
+                    className="p-2 rounded-lg bg-[var(--cta-bg)] hover:brightness-110 transition-colors text-[var(--cta-text)] disabled:opacity-50"
                   >
                     {acceptingFriendId === req.user_id ? (
                       <div className="w-4 h-4 border-2 border-t-transparent border-white rounded-full animate-spin" />
@@ -374,7 +374,7 @@ export default function PlayersTab({
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all font-bold text-sm ${
                       isFriendInGame
                         ? "bg-amber-500/15 text-amber-500"
-                        : "bg-[var(--surface)] group-hover:bg-[var(--cta-bg)] group-hover:text-white text-[var(--text-primary)]"
+                        : "bg-[var(--surface)] group-hover:bg-[var(--cta-bg)] group-hover:text-[var(--cta-text)] text-[var(--text-primary)]"
                     }`}
                   >
                     <Play className="w-3.5 h-3.5" />
