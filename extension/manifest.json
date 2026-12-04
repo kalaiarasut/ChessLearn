@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "Chessify — Chess.com Game Review",
+  "version": "1.0.0",
+  "description": "Capture games just played on Chess.com and open them in Chessify for instant Stockfish 18 Game Review.",
+  "permissions": [
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://www.chess.com/*",
+    "https://api.chess.com/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Review on Chessify",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.chess.com/game/*",
+        "https://www.chess.com/play/*",
+        "https://www.chess.com/analysis*"
+      ],
+      "js": [
+        "chesscom-content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

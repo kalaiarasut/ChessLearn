@@ -21,6 +21,8 @@ import { useDisplayPreferences } from "@/lib/display-preferences-context";
 import { ACHIEVEMENTS } from "@/lib/data/gamification";
 import { showAchievement } from "@/components/ui/AchievementToast";
 import { evaluateMoveAchievements, evaluateGameEndAchievements } from "@/lib/chess/achievement-engine";
+import GameImportPanel from "@/components/analysis/GameImportPanel";
+import { type ReplayArchiveEntry as SharedReplayArchiveEntry } from "@/lib/replay-archive";
 
 const FILES = ["a", "b", "c", "d", "e", "f", "g", "h"] as const;
 const DEFAULT_FEN = new Chess().fen();
@@ -1371,8 +1373,6 @@ export default function PlayComputerPage() {
   const [reviewPreviewPlyIndex, setReviewPreviewPlyIndex] = useState<number | null>(null);
   const [reviewCelebrationPly, setReviewCelebrationPly] = useState<number | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
-  const [importPgnText, setImportPgnText] = useState("");
-  const importFileInputRef = useRef<HTMLInputElement>(null);
   const [reviewCelebrationPhase, setReviewCelebrationPhase] = useState<"hidden" | "center" | "corner">("hidden");
   const [showReviewCelebrationLabel, setShowReviewCelebrationLabel] = useState(false);
   const [rightClickHighlights, setRightClickHighlights] = useState<Set<Square>>(new Set());
@@ -3545,72 +3545,12 @@ export default function PlayComputerPage() {
     downloadReplayPgnDocument(replayArchive, `ChessLearn-replays-${new Date().toISOString().slice(0, 10)}.pgn`);
   };
 
-  const handleImportPgn = (pgn: string) => {
-    try {
-      const g = new Chess();
-      g.loadPgn(pgn);
-      
-      const historyMoves = g.history();
-      
-      const replayGame = new Chess();
-      const fenHistory = [replayGame.fen()];
-      const sanMoves: string[] = [];
-      
-      for (const move of historyMoves) {
-        const res = replayGame.move(move);
-        fenHistory.push(replayGame.fen());
-        sanMoves.push(res.san);
-      }
-      
-      const header = g.header();
-      
-      const entry: ReplayArchiveEntry = {
-        id: createReplaySessionId(),
-        createdAt: new Date().toISOString(),
-        finalFen: replayGame.fen(),
-        fenHistory,
-        sanMoves,
-        moveCount: sanMoves.length,
-        timeControlMinutes: 10,
-        playerSide: "w",
-        opponentLabel: header.Black || "Black",
-        outcome: g.isCheckmate() ? "loss" : (g.isDraw() ? "draw" : "win"),
-        outcomeLabel: "Imported",
-        title: "Imported Game",
-        reason: "Imported from PGN",
-        resultTag: header.Result === "1-0" || header.Result === "0-1" || header.Result === "1/2-1/2" ? header.Result : "1/2-1/2",
-        whiteLabel: header.White || "White",
-        blackLabel: header.Black || "Black",
-      };
-
-      setReplayArchive((prev) => {
-        const nextArchive = [entry, ...prev.filter((item) => item.id !== entry.id)].slice(0, REPLAY_ARCHIVE_MAX_ITEMS);
-        window.localStorage.setItem(REPLAY_ARCHIVE_STORAGE_KEY, JSON.stringify(nextArchive));
-        return nextArchive;
-      });
-      setShowImportModal(false);
-      setImportPgnText("");
-      router.push(`/analysis?id=${entry.id}`);
-    } catch (e) {
-      alert("Failed to parse PGN.");
-    }
-  };
-
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      const content = evt.target?.result as string;
-      if (content) {
-        handleImportPgn(content);
-      }
-    };
-    reader.readAsText(file);
-    if (importFileInputRef.current) {
-      importFileInputRef.current.value = "";
-    }
+  const handleGameImportedFromModal = (entry: SharedReplayArchiveEntry) => {
+    setReplayArchive((prev) =>
+      [entry, ...prev.filter((item) => item.id !== entry.id)].slice(0, REPLAY_ARCHIVE_MAX_ITEMS)
+    );
+    setShowImportModal(false);
+    router.push(`/analysis?id=${encodeURIComponent(entry.id)}`);
   };
 
   const deleteReplayEntry = (entryId: string) => {
@@ -5700,48 +5640,22 @@ export default function PlayComputerPage() {
 
       {showImportModal && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-          <div className="bg-[var(--surface)] rounded-2xl border border-[var(--border)] shadow-2xl p-6 w-full max-w-lg flex flex-col gap-4">
-            <h2 className="text-xl font-bold text-[var(--text-primary)] mb-2">Import Game (PGN)</h2>
-            
-            <div className="flex flex-col gap-2">
-              <label className="text-sm font-semibold text-[var(--text-secondary)]">Select PGN File</label>
-              <input 
-                type="file" 
-                accept=".pgn"
-                ref={importFileInputRef}
-                onChange={handleFileUpload}
-                className="w-full text-sm text-[var(--text-secondary)] file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-[var(--surface-alt)] file:text-[var(--text-primary)] hover:file:bg-[var(--surface-hover)] cursor-pointer"
-              />
-            </div>
-            
-            <div className="flex items-center gap-4 my-2">
-              <div className="flex-1 h-px bg-[var(--border)]"></div>
-              <span className="text-sm text-[var(--text-secondary)] font-medium uppercase tracking-wider">or paste text</span>
-              <div className="flex-1 h-px bg-[var(--border)]"></div>
-            </div>
-
-            <textarea 
-              value={importPgnText}
-              onChange={(e) => setImportPgnText(e.target.value)}
-              placeholder="[Event &quot;Live Chess&quot;]..."
-              className="w-full h-32 bg-[var(--bg)] border border-[var(--border)] rounded-lg p-3 text-sm font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--cta-bg)] transition-colors resize-none"
-            />
-
-            <div className="flex justify-end gap-3 mt-4">
-              <button 
+          <div className="bg-[var(--surface)] rounded-2xl border border-[var(--border)] shadow-2xl p-6 w-full max-w-2xl flex flex-col gap-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xl font-bold text-[var(--text-primary)]">Import Game for Review</h2>
+              <button
+                type="button"
                 onClick={() => setShowImportModal(false)}
-                className="px-5 py-2.5 rounded-xl border border-[var(--border)] text-[var(--text-primary)] hover:bg-[var(--surface-alt)] transition-colors font-semibold"
+                className="rounded-lg border border-[var(--border)] px-2.5 py-1 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-alt)] transition-colors"
               >
-                Cancel
-              </button>
-              <button 
-                onClick={() => handleImportPgn(importPgnText)}
-                disabled={!importPgnText.trim()}
-                className="px-5 py-2.5 rounded-xl bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] font-bold transition-colors shadow-md disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                Import
+                ESC
               </button>
             </div>
+            <GameImportPanel
+              variant="modal"
+              onImported={handleGameImportedFromModal}
+              onClose={() => setShowImportModal(false)}
+            />
           </div>
         </div>
       )}

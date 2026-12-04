@@ -1,74 +1,10 @@
 import { NextResponse } from "next/server";
-import { Chess } from "chess.js";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-
-const REPLAY_ARCHIVE_MAX_ITEMS = 60;
-
-type ReplayOutcome = "win" | "loss" | "draw";
-
-type ReplayArchiveEntry = {
-  id: string;
-  createdAt: string;
-  finalFen: string;
-  fenHistory: string[];
-  sanMoves: string[];
-  moveCount: number;
-  timeControlMinutes: number;
-  playerSide: "w" | "b" | "bot-vs-bot";
-  opponentLabel: string;
-  outcome: ReplayOutcome;
-  outcomeLabel: string;
-  title: string;
-  reason: string;
-  resultTag: "1-0" | "0-1" | "1/2-1/2";
-  whiteLabel: string;
-  blackLabel: string;
-};
-
-function normalizeReplayEntry(value: unknown): ReplayArchiveEntry | null {
-  if (!value || typeof value !== "object") {
-    return null;
-  }
-
-  const entry = value as Partial<ReplayArchiveEntry>;
-  if (
-    typeof entry.id !== "string" ||
-    typeof entry.createdAt !== "string" ||
-    typeof entry.finalFen !== "string" ||
-    !Array.isArray(entry.fenHistory) ||
-    !Array.isArray(entry.sanMoves)
-  ) {
-    return null;
-  }
-
-  try {
-    new Chess(entry.finalFen);
-  } catch {
-    return null;
-  }
-
-  return {
-    id: entry.id.slice(0, 120),
-    createdAt: entry.createdAt,
-    finalFen: entry.finalFen,
-    fenHistory: entry.fenHistory.filter((fenValue): fenValue is string => typeof fenValue === "string").slice(0, 600),
-    sanMoves: entry.sanMoves.filter((move): move is string => typeof move === "string").slice(0, 600),
-    moveCount: typeof entry.moveCount === "number" ? entry.moveCount : 0,
-    timeControlMinutes: typeof entry.timeControlMinutes === "number" ? entry.timeControlMinutes : 10,
-    playerSide:
-      entry.playerSide === "w" || entry.playerSide === "b" || entry.playerSide === "bot-vs-bot"
-        ? entry.playerSide
-        : "w",
-    opponentLabel: typeof entry.opponentLabel === "string" ? entry.opponentLabel : "Stockfish",
-    outcome: entry.outcome === "win" || entry.outcome === "loss" || entry.outcome === "draw" ? entry.outcome : "draw",
-    outcomeLabel: typeof entry.outcomeLabel === "string" ? entry.outcomeLabel : "Draw",
-    title: typeof entry.title === "string" ? entry.title : "Game",
-    reason: typeof entry.reason === "string" ? entry.reason : "Game ended",
-    resultTag: entry.resultTag === "1-0" || entry.resultTag === "0-1" || entry.resultTag === "1/2-1/2" ? entry.resultTag : "1/2-1/2",
-    whiteLabel: typeof entry.whiteLabel === "string" ? entry.whiteLabel : "White",
-    blackLabel: typeof entry.blackLabel === "string" ? entry.blackLabel : "Black",
-  };
-}
+import {
+  normalizeReplayEntry,
+  REPLAY_ARCHIVE_MAX_ITEMS,
+  type ReplayArchiveEntry,
+} from "@/lib/replay-archive";
 
 function normalizeReplayArchive(value: unknown) {
   if (!Array.isArray(value)) {

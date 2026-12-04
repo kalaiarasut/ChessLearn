@@ -21,6 +21,7 @@ export default function Navbar() {
           <Link href="/puzzles" className="hover:text-[var(--text-primary)] transition-colors">Puzzles</Link>
           <Link href="/learn" className="hover:text-[var(--text-primary)] transition-colors">Learn</Link>
           <Link href="/play/online" className="hover:text-[var(--text-primary)] transition-colors">Play</Link>
+          <Link href="/analysis" className="hover:text-[var(--text-primary)] transition-colors">Review</Link>
           <Link href="/leaderboard" className="hover:text-[var(--text-primary)] transition-colors">Leaderboard</Link>
           <Link href="/spectate" className="hover:text-[var(--text-primary)] transition-colors">Spectate</Link>
           <Link href="/whats-new" className="hover:text-[var(--text-primary)] transition-colors">What&apos;s New</Link>
@@ -52,6 +53,7 @@ export default function Navbar() {
             <Link href="/puzzles" onClick={() => setIsMobileMenuOpen(false)}>Puzzles</Link>
             <Link href="/learn" onClick={() => setIsMobileMenuOpen(false)}>Learn</Link>
             <Link href="/play/online" onClick={() => setIsMobileMenuOpen(false)}>Play</Link>
+            <Link href="/analysis" onClick={() => setIsMobileMenuOpen(false)}>Review</Link>
             <Link href="/leaderboard" onClick={() => setIsMobileMenuOpen(false)}>Leaderboard</Link>
             <Link href="/spectate" onClick={() => setIsMobileMenuOpen(false)}>Spectate</Link>
             <Link href="/whats-new" onClick={() => setIsMobileMenuOpen(false)}>What&apos;s New</Link>

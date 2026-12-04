@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState, useMemo, Suspense, useRef } from "react";
-import { useSearchParams } from "next/navigation";
+import { useEffect, useState, useMemo, Suspense, useRef, useCallback } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Chess } from "chess.js";
 import type { Square } from "chess.js";
 import Link from "next/link";
@@ -21,41 +21,32 @@ import {
   Star,
   ThumbsUp,
   X,
+  ArrowLeft,
+  ArrowUpDown,
+  ExternalLink,
 } from "lucide-react";
 import themeManifest from "@/data/themeManifest.json";
+import Navbar from "@/components/ui/Navbar";
+import GameImportPanel from "@/components/analysis/GameImportPanel";
 import { useDisplayPreferences } from "@/lib/display-preferences-context";
+import {
+  loadLocalChesscomUsername,
+  loadLocalReplayArchive,
+  parsePgnToReplayEntry,
+  syncReplayArchiveWithServer,
+  upsertReplayEntryAndSync,
+  type ReplayArchiveEntry,
+  type ReplaySource,
+} from "@/lib/replay-archive";
 import {
   useGameReview,
   type MoveReviewCategory,
   type ReviewedMove,
 } from "../play/computer/use-game-review";
 
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-type ReplayOutcome = "win" | "loss" | "draw";
-
-type ReplayArchiveEntry = {
-  id: string;
-  createdAt: string;
-  finalFen: string;
-  fenHistory: string[];
-  sanMoves: string[];
-  moveCount: number;
-  timeControlMinutes: number;
-  playerSide: "w" | "b" | "bot-vs-bot";
-  opponentLabel: string;
-  outcome: ReplayOutcome;
-  outcomeLabel: string;
-  title: string;
-  reason: string;
-  resultTag: "1-0" | "0-1" | "1/2-1/2";
-  whiteLabel: string;
-  blackLabel: string;
-};
-
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const REPLAY_ARCHIVE_STORAGE_KEY = "ChessLearn.bot.replayArchive.v1";
+const EXTENSION_PENDING_IMPORT_KEY = "ChessLearn.extension.pendingImport.v1";
 const BOARD_THEME_ASSETS = themeManifest.boardAssets as Record<string, string>;
 const PIECE_THEME_ASSETS = themeManifest.pieceAssets as Record<string, string>;
 const FILES = ["a", "b", "c", "d", "e", "f", "g", "h"] as const;
@@ -199,23 +190,23 @@ const EXPANDED_CATEGORIES: MoveReviewCategory[] = [
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-const safeParseReplayArchive = (
-  serializedArchive: string | null
-): ReplayArchiveEntry[] => {
-  if (!serializedArchive) return [];
-  try {
-    const parsed = JSON.parse(serializedArchive) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed as ReplayArchiveEntry[];
-  } catch {
-    return [];
+function decodeBase64UrlUtf8(encoded: string): string {
+  const normalized = encoded.replace(/-/g, "+").replace(/_/g, "/");
+  const padding = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
+  const binary = atob(`${normalized}${padding}`);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
   }
-};
+  return new TextDecoder().decode(bytes);
+}
 
-const getSquareCenter = (sq: string) => {
+const getSquareCenter = (sq: string, flipped = false) => {
   const col = FILES.indexOf(sq[0] as typeof FILES[number]);
   const row = 8 - Number(sq[1]);
-  return { x: (col + 0.5) * 12.5, y: (row + 0.5) * 12.5 };
+  const displayCol = flipped ? 7 - col : col;
+  const displayRow = flipped ? 7 - row : row;
+  return { x: (displayCol + 0.5) * 12.5, y: (displayRow + 0.5) * 12.5 };
 };
 
 const clamp = (value: number, min: number, max: number) =>
@@ -351,11 +342,17 @@ function ReviewSymbol({
 // ─── Component ────────────────────────────────────────────────────────────────
 
 function AnalysisContent() {
+  const router = useRouter();
   const searchParams = useSearchParams();
+  const displayPrefs = useDisplayPreferences();
   const id = searchParams?.get("id");
+  const queryPgn = searchParams?.get("pgn");
+  const sourceParam = searchParams?.get("source");
 
   const [gameEntry, setGameEntry] = useState<ReplayArchiveEntry | null>(null);
   const [loading, setLoading] = useState(true);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [isFlipped, setIsFlipped] = useState(false);
   const [currentMoveIndex, setCurrentMoveIndex] = useState(0);
   const [isPlayingHistory, setIsPlayingHistory] = useState(false);
   const [hasStartedReview, setHasStartedReview] = useState(false);
@@ -369,25 +366,192 @@ function AnalysisContent() {
   const [showCelebrationLabel, setShowCelebrationLabel] = useState(false);
   const celebTimers = useRef<number[]>([]);
 
-  useEffect(() => {
-    const stored = localStorage.getItem(REPLAY_ARCHIVE_STORAGE_KEY);
-    const archive = safeParseReplayArchive(stored);
-    const found = archive.find((g) => g.id === id);
-    const loadTimer = window.setTimeout(() => {
-      if (found) {
-        setGameEntry(found);
-        setCurrentMoveIndex(0);
-        setHasStartedReview(false);
-        setIsPlayingHistory(false);
-        setIsStatsExpanded(false);
-      } else {
-        setGameEntry(null);
-      }
-      setLoading(false);
-    }, 0);
+  const applyLoadedEntry = useCallback((entry: ReplayArchiveEntry | null) => {
+    if (entry) {
+      setGameEntry(entry);
+      setIsFlipped(entry.playerSide === "b");
+      setCurrentMoveIndex(0);
+      setHasStartedReview(false);
+      setIsPlayingHistory(false);
+      setIsStatsExpanded(false);
+      setImportError(null);
+    } else {
+      setGameEntry(null);
+    }
+  }, []);
 
-    return () => window.clearTimeout(loadTimer);
-  }, [id]);
+  const importAndOpenPgn = useCallback(
+    async (
+      rawPgn: string,
+      meta: {
+        source?: ReplaySource;
+        externalUrl?: string;
+        focusUsername?: string;
+        timeClass?: string;
+      } = {}
+    ) => {
+      try {
+        const entry = parsePgnToReplayEntry(rawPgn, {
+          source: meta.source ?? (sourceParam === "extension" ? "extension" : "pgn"),
+          externalUrl: meta.externalUrl,
+          focusUsername: meta.focusUsername || loadLocalChesscomUsername() || undefined,
+          timeClass: meta.timeClass,
+        });
+        await upsertReplayEntryAndSync(entry);
+        applyLoadedEntry(entry);
+        setLoading(false);
+        router.replace(`/analysis?id=${encodeURIComponent(entry.id)}`);
+      } catch (err) {
+        setImportError(
+          err instanceof Error ? err.message : "Could not import PGN for review."
+        );
+        setLoading(false);
+      }
+    },
+    [applyLoadedEntry, router, sourceParam]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function resolveInitialGame() {
+      setLoading(true);
+      setImportError(null);
+
+      // 1. Check URL hash (#pgn=...) or query (?pgn=...)
+      const hashStr =
+        typeof window !== "undefined" ? window.location.hash : "";
+      const hashParams = new URLSearchParams(
+        hashStr.startsWith("#") ? hashStr.slice(1) : hashStr
+      );
+      const hashPgnB64 = hashParams.get("pgn");
+      const hashSource = hashParams.get("source") as ReplaySource | null;
+      const hashUrl = hashParams.get("url") ?? undefined;
+      const hashFocus = hashParams.get("user") ?? undefined;
+
+      if (hashPgnB64) {
+        try {
+          const decoded = decodeBase64UrlUtf8(hashPgnB64);
+          if (!cancelled) {
+            await importAndOpenPgn(decoded, {
+              source: hashSource ?? "extension",
+              externalUrl: hashUrl,
+              focusUsername: hashFocus,
+            });
+          }
+          return;
+        } catch {
+          if (!cancelled) {
+            setImportError("Failed to decode game data from URL.");
+            setLoading(false);
+          }
+          return;
+        }
+      }
+
+      if (queryPgn) {
+        if (!cancelled) {
+          await importAndOpenPgn(queryPgn, {
+            source: sourceParam === "extension" ? "extension" : "pgn",
+          });
+        }
+        return;
+      }
+
+      // 2. Check pending handoff staged by the browser extension in localStorage
+      if (typeof window !== "undefined") {
+        const pendingRaw = window.localStorage.getItem(EXTENSION_PENDING_IMPORT_KEY);
+        if (pendingRaw && (sourceParam === "extension" || !id)) {
+          window.localStorage.removeItem(EXTENSION_PENDING_IMPORT_KEY);
+          try {
+            const parsedPending = JSON.parse(pendingRaw) as {
+              pgn?: string;
+              url?: string;
+              focusUsername?: string;
+              timeClass?: string;
+            };
+            if (parsedPending.pgn) {
+              if (!cancelled) {
+                await importAndOpenPgn(parsedPending.pgn, {
+                  source: "extension",
+                  externalUrl: parsedPending.url,
+                  focusUsername: parsedPending.focusUsername,
+                  timeClass: parsedPending.timeClass,
+                });
+              }
+              return;
+            }
+          } catch {
+            // Ignore malformed pending handoff payload.
+          }
+        }
+      }
+
+      // 3. Look up by ?id= in localStorage first, then Supabase sync
+      if (id) {
+        const localArchive = loadLocalReplayArchive();
+        const localHit = localArchive.find((g) => g.id === id);
+        if (localHit) {
+          if (!cancelled) {
+            applyLoadedEntry(localHit);
+            setLoading(false);
+          }
+          return;
+        }
+
+        const syncedArchive = await syncReplayArchiveWithServer();
+        const serverHit = syncedArchive.find((g) => g.id === id) ?? null;
+        if (!cancelled) {
+          applyLoadedEntry(serverHit);
+          if (!serverHit) {
+            setImportError("Could not find that saved game replay.");
+          }
+          setLoading(false);
+        }
+        return;
+      }
+
+      // 4. No id / pgn: show the Game Review Hub
+      if (!cancelled) {
+        applyLoadedEntry(null);
+        setLoading(false);
+      }
+    }
+
+    void resolveInitialGame();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [applyLoadedEntry, id, importAndOpenPgn, queryPgn, sourceParam]);
+
+  // Listen for live handoff messages from the Chessify browser extension
+  useEffect(() => {
+    const handleExtensionMessage = (event: MessageEvent) => {
+      if (event.source !== window || !event.data || typeof event.data !== "object") {
+        return;
+      }
+      const payload = event.data as {
+        type?: string;
+        pgn?: string;
+        url?: string;
+        focusUsername?: string;
+        timeClass?: string;
+      };
+      if (payload.type !== "CHESSIFY_IMPORT_GAME" || typeof payload.pgn !== "string") {
+        return;
+      }
+      void importAndOpenPgn(payload.pgn, {
+        source: "extension",
+        externalUrl: payload.url,
+        focusUsername: payload.focusUsername,
+        timeClass: payload.timeClass,
+      });
+    };
+
+    window.addEventListener("message", handleExtensionMessage);
+    return () => window.removeEventListener("message", handleExtensionMessage);
+  }, [importAndOpenPgn]);
 
   // Stable memoised references so useGameReview deps don't change on every render
   const history = useMemo(() => gameEntry?.fenHistory ?? [], [gameEntry]);
@@ -649,8 +813,11 @@ function AnalysisContent() {
     boardObj = new Chess();
   }
   const boardRows = boardObj.board();
-  const boardTheme = themeManifest.defaultBoardTheme;
-  const pieceTheme = themeManifest.defaultPieceTheme;
+  const displayedBoardRows = isFlipped
+    ? [...boardRows].reverse().map((row) => [...row].reverse())
+    : boardRows;
+  const boardTheme = displayPrefs.boardTheme || themeManifest.defaultBoardTheme;
+  const pieceTheme = displayPrefs.pieceTheme || themeManifest.defaultPieceTheme;
 
   // Celebration coords
   const celebrationReview =
@@ -659,7 +826,7 @@ function AnalysisContent() {
     ? MOVE_REVIEW_TONES[celebrationReview.category]
     : null;
   const celebrationCoords = celebrationReview
-    ? getSquareCenter(celebrationReview.to)
+    ? getSquareCenter(celebrationReview.to, isFlipped)
     : null;
 
   // Manual controls (only when ready)
@@ -712,45 +879,100 @@ function AnalysisContent() {
 
   if (!gameEntry) {
     return (
-      <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center text-[var(--text-primary)]">
-        <div className="text-center">
-          <h2 className="text-2xl font-bold mb-4">No Game Found</h2>
-          <p className="text-[var(--text-secondary)] mb-6">
-            Could not find a valid game replay.
-          </p>
-          <Link
-            href="/play/computer"
-            className="px-6 py-3 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] font-bold rounded-lg transition-colors"
-          >
-            Play a Game
-          </Link>
-        </div>
+      <div className="min-h-screen bg-[var(--bg)] text-[var(--text-primary)]">
+        <Navbar />
+        {importError && (
+          <div className="mx-auto max-w-6xl px-4 sm:px-6 pt-28 -mb-20">
+            <div className="rounded-xl border border-[var(--error-border)] bg-[var(--error-bg)] px-4 py-3 text-sm text-[var(--error-text)]">
+              {importError}
+            </div>
+          </div>
+        )}
+        <GameImportPanel variant="hub" />
       </div>
     );
   }
 
+  const topSide = isFlipped ? "w" : "b";
+  const bottomSide = isFlipped ? "b" : "w";
+  const topLabel = topSide === "b" ? gameEntry.blackLabel : gameEntry.whiteLabel;
+  const bottomLabel = bottomSide === "w" ? gameEntry.whiteLabel : gameEntry.blackLabel;
+  const topRating = topSide === "b" ? gameEntry.blackRating : gameEntry.whiteRating;
+  const bottomRating = bottomSide === "w" ? gameEntry.whiteRating : gameEntry.blackRating;
+
   return (
-    <div className="min-h-screen bg-[var(--bg)] text-[var(--text-primary)] flex select-none justify-center">
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text-primary)] flex flex-col items-center select-none">
+      <div className="w-full max-w-5xl px-4 md:px-6 pt-4 flex items-center justify-between gap-3">
+        <Link
+          href="/analysis"
+          className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-xs sm:text-sm font-semibold text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] transition-colors"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Review Hub
+        </Link>
+
+        <div className="flex items-center gap-2">
+          {gameEntry.source && (
+            <span className="hidden sm:inline-flex items-center rounded-full border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+              {gameEntry.source === "extension"
+                ? "Extension Capture"
+                : gameEntry.source === "chesscom"
+                  ? "Chess.com"
+                  : gameEntry.source === "pgn"
+                    ? "PGN Import"
+                    : "Bot Replay"}
+              {gameEntry.timeClass ? ` · ${gameEntry.timeClass}` : ""}
+            </span>
+          )}
+          {gameEntry.externalUrl && (
+            <a
+              href={gameEntry.externalUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] transition-colors"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              Source
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={() => setIsFlipped((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] transition-colors"
+          >
+            <ArrowUpDown className="h-3.5 w-3.5" />
+            Flip
+          </button>
+        </div>
+      </div>
+
       <div className="w-full max-w-5xl flex flex-col md:flex-row p-4 md:p-6 gap-6 justify-center items-start overflow-auto">
 
         {/* ── Board Section ── */}
         <div className="w-full max-w-[600px] flex flex-col items-center">
 
-          {/* Black player */}
+          {/* Top player */}
           <div className="w-full flex items-center justify-between mb-2 px-1">
             <div className="flex items-center space-x-3">
               <div className="w-10 h-10 bg-[var(--surface-alt)] border border-[var(--border)] rounded-sm overflow-hidden flex items-center justify-center">
-                <span className="text-2xl text-[var(--text-primary)]">♙</span>
-              </div>
-              <div className="flex flex-col">
-                <span className="font-semibold text-sm text-[var(--text-primary)]">
-                  {gameEntry.blackLabel}
+                <span className="text-2xl text-[var(--text-primary)]">
+                  {topSide === "b" ? "♙" : "♘"}
                 </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-sm text-[var(--text-primary)]">
+                  {topLabel}
+                </span>
+                {typeof topRating === "number" && (
+                  <span className="text-xs font-medium text-[var(--text-muted)]">
+                    ({topRating})
+                  </span>
+                )}
               </div>
             </div>
 
             {/* Live move badge (top) */}
-            {currentTone && currentReview && currentReview.mover === "b" && (
+            {currentTone && currentReview && currentReview.mover === topSide && (
               <div
                 className="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold shadow-md animate-[fadeIn_0.2s_ease]"
                 style={{
@@ -779,9 +1001,11 @@ function AnalysisContent() {
 
             {/* Grid */}
             <div className="absolute inset-0 grid grid-cols-8 grid-rows-8">
-              {boardRows.map((row, rowIndex) =>
+              {displayedBoardRows.map((row, rowIndex) =>
                 row.map((piece, colIndex) => {
-                  const square = `${FILES[colIndex]}${8 - rowIndex}` as Square;
+                  const actualRow = isFlipped ? 7 - rowIndex : rowIndex;
+                  const actualCol = isFlipped ? 7 - colIndex : colIndex;
+                  const square = `${FILES[actualCol]}${8 - actualRow}` as Square;
                   const pieceCode = piece
                     ? `${piece.color}${piece.type}`
                     : null;
@@ -796,13 +1020,13 @@ function AnalysisContent() {
                       {/* Rank labels */}
                       {colIndex === 0 && (
                         <span className="absolute top-0.5 left-0.5 text-[10px] font-bold text-white/60 select-none z-10">
-                          {8 - rowIndex}
+                          {8 - actualRow}
                         </span>
                       )}
                       {/* File labels */}
                       {rowIndex === 7 && (
                         <span className="absolute bottom-0.5 right-1 text-[10px] font-bold text-white/60 select-none z-10">
-                          {FILES[colIndex]}
+                          {FILES[actualCol]}
                         </span>
                       )}
 
@@ -911,18 +1135,27 @@ function AnalysisContent() {
               )}
           </div>
 
-          {/* White player + controls */}
+          {/* Bottom player + controls */}
           <div className="w-full flex items-center justify-between mt-2 px-1">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 bg-[var(--surface-alt)] border border-[var(--border)] rounded-sm overflow-hidden flex items-center justify-center">
-                <span className="text-2xl text-[var(--text-primary)]">♘</span>
+                <span className="text-2xl text-[var(--text-primary)]">
+                  {bottomSide === "w" ? "♘" : "♙"}
+                </span>
               </div>
-              <span className="font-semibold text-sm text-[var(--text-primary)]">
-                {gameEntry.whiteLabel}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-sm text-[var(--text-primary)]">
+                  {bottomLabel}
+                </span>
+                {typeof bottomRating === "number" && (
+                  <span className="text-xs font-medium text-[var(--text-muted)]">
+                    ({bottomRating})
+                  </span>
+                )}
+              </div>
 
               {/* Live move badge (bottom) */}
-              {currentTone && currentReview && currentReview.mover === "w" && (
+              {currentTone && currentReview && currentReview.mover === bottomSide && (
                 <div
                   className="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold shadow-md animate-[fadeIn_0.2s_ease]"
                   style={{
