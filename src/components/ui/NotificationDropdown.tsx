@@ -38,7 +38,7 @@ export function NotificationDropdown() {
       .from('notifications')
       .select(`
         *,
-        actor:profiles!actor_id(username, handle, avatar)
+        actor:profiles!actor_id(username, avatar_url)
       `)
       .eq('user_id', user.id)
       .order('created_at', { ascending: false })

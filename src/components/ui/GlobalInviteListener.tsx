@@ -24,29 +24,50 @@ export default function GlobalInviteListener() {
 
   useEffect(() => {
     let channel: ReturnType<typeof supabase.channel> | null = null;
+    let activeUserId: string | null = null;
 
-    const setupListener = async () => {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session?.user) return;
-
-      channel = supabase.channel(`invites:${session.user.id}`);
-      
-      channel.on('broadcast', { event: 'game_invite' }, ({ payload }: any) => {
-        setInvite(payload as InvitePayload);
-        setTimeLeft(10);
-      })
-      .on('broadcast', { event: 'invite_rejected' }, () => {
-        // Simple notification
-        alert("Your match invitation was rejected.");
-      }).subscribe();
+    const subscribeForUser = (uid: string) => {
+      if (activeUserId === uid && channel) return;
+      if (channel) {
+        supabase.removeChannel(channel);
+        channel = null;
+      }
+      activeUserId = uid;
+      channel = supabase.channel(`invites:${uid}`);
+      channel
+        .on('broadcast', { event: 'game_invite' }, ({ payload }: any) => {
+          setInvite(payload as InvitePayload);
+          setTimeLeft(10);
+        })
+        .on('broadcast', { event: 'invite_rejected' }, () => {
+          alert("Your match invitation was rejected.");
+        })
+        .subscribe();
     };
 
-    setupListener();
+    supabase.auth.getSession().then(({ data: { session } }: any) => {
+      if (session?.user?.id) {
+        subscribeForUser(session.user.id);
+      }
+    });
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event: any, session: any) => {
+      if (session?.user?.id) {
+        subscribeForUser(session.user.id);
+      } else {
+        activeUserId = null;
+        if (channel) {
+          supabase.removeChannel(channel);
+          channel = null;
+        }
+      }
+    });
 
     return () => {
+      subscription.unsubscribe();
       if (channel) supabase.removeChannel(channel);
     };
-  }, []);
+  }, [supabase]);
 
   // Timer countdown
   useEffect(() => {
@@ -83,13 +104,14 @@ export default function GlobalInviteListener() {
       await rejectMatch(invite.matchId);
       
       const channel = supabase.channel(`invites:${invite.inviterId}`);
-      channel.subscribe((status: any) => {
+      channel.subscribe(async (status: any) => {
         if (status === 'SUBSCRIBED') {
-          channel.send({
+          await channel.send({
             type: 'broadcast',
             event: 'invite_rejected',
             payload: { matchId: invite.matchId }
           });
+          supabase.removeChannel(channel);
         }
       });
     } catch (e) {

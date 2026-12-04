@@ -138,8 +138,8 @@ export function NotificationsDrawer({ isOpen, onClose, notifications = [], onMar
                   activeNotifications.map((notification, index) => {
                     const iconData = getIconData(notification.type);
                     const Icon = iconData.icon;
-                    const actorName = notification.actor?.username || notification.actor?.handle || 'Someone';
-                    const actorAvatar = notification.actor?.avatar;
+                    const actorName = notification.actor?.username || 'Someone';
+                    const actorAvatar = notification.actor?.avatar_url;
 
                     return (
                       <motion.div

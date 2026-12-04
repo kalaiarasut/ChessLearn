@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import { LayoutGrid, List, User } from "lucide-react";
 import { fetchUserGames } from "@/app/actions/history";
 import { Chess } from "chess.js";
+import { useRouter } from "next/navigation";
 import themeManifest from "@/data/themeManifest.json";
 
 const PIECE_THEME_ASSETS = themeManifest.pieceAssets as Record<string, string>;
@@ -52,6 +53,7 @@ interface GamesHistoryProps {
 }
 
 export default function GamesHistory({ userId }: GamesHistoryProps) {
+  const router = useRouter();
   const [games, setGames] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [view, setView] = useState<"grid" | "list">("list");
@@ -156,7 +158,51 @@ export default function GamesHistory({ userId }: GamesHistoryProps) {
                     <div className="text-[10px] text-[var(--text-muted)]">
                       {new Date(game.created_at).toLocaleDateString()}
                     </div>
-                    <button className="text-[10px] font-bold text-[var(--cta-bg)] hover:text-[var(--cta-hover)] transition-colors px-2 py-0.5 border border-[var(--cta-bg)] rounded">
+                    <button
+                      onClick={() => {
+                        const parsed = new Chess();
+                        try {
+                          if (game.pgn) parsed.loadPgn(game.pgn);
+                        } catch {}
+                        const startFen = parsed.getHeaders()?.FEN;
+                        const replay = new Chess(startFen || undefined);
+                        const fenHistory = [replay.fen()];
+                        const sanMoves: string[] = [];
+                        for (const m of parsed.history({ verbose: true })) {
+                          replay.move(m.san);
+                          fenHistory.push(replay.fen());
+                          sanMoves.push(m.san);
+                        }
+                        const outcome = isWin ? "win" : isDraw ? "draw" : "loss";
+                        const resultTag = !game.winner_id ? "1/2-1/2" : game.winner_id === game.white_player_id ? "1-0" : "0-1";
+                        const entry = {
+                          id: game.id,
+                          createdAt: game.created_at,
+                          finalFen: parsed.fen(),
+                          fenHistory,
+                          sanMoves,
+                          moveCount: sanMoves.length,
+                          timeControlMinutes: 10,
+                          playerSide: isWhite ? "w" : "b",
+                          opponentLabel: opponent?.username || "Opponent",
+                          outcome,
+                          outcomeLabel: isWin ? "Won" : isDraw ? "Draw" : "Lost",
+                          title: `vs ${opponent?.username || "Opponent"}`,
+                          reason: game.status === "abandoned" ? "Abandonment" : "Completed",
+                          resultTag,
+                          whiteLabel: game.white_player?.username || "White",
+                          blackLabel: game.black_player?.username || "Black",
+                        };
+                        try {
+                          const raw = window.localStorage.getItem("ChessLearn.bot.replayArchive.v1");
+                          const prev = raw ? JSON.parse(raw) : [];
+                          const next = [entry, ...(Array.isArray(prev) ? prev.filter((item: any) => item?.id !== game.id) : [])].slice(0, 60);
+                          window.localStorage.setItem("ChessLearn.bot.replayArchive.v1", JSON.stringify(next));
+                        } catch {}
+                        router.push(`/analysis?id=${game.id}`);
+                      }}
+                      className="text-[10px] font-bold text-[var(--cta-bg)] hover:text-[var(--cta-hover)] transition-colors px-2 py-0.5 border border-[var(--cta-bg)] rounded"
+                    >
                       Analyse
                     </button>
                   </div>
