@@ -820,17 +820,20 @@ function PlayOnlineContent() {
     );
 
     if (nextSnap.history.length > prevLen && nextSnap.history.length > 0) {
-      const verbose = nextSnap.chess.history({ verbose: true });
-      const lastMove = verbose[verbose.length - 1];
-      if (lastMove) {
-        setDisplayLastMove({ from: lastMove.from, to: lastMove.to });
-        const rook = getCastleRookSquares(lastMove);
-        setLastAnimatedMove({
-          from: lastMove.from as Square,
-          to: lastMove.to as Square,
-          ...rook,
-          key: Date.now() + Math.random(),
-        });
+      const lm = nextSnap.lastMoveMeta;
+      if (lm) {
+        setDisplayLastMove({ from: lm.from ?? lm.to, to: lm.to });
+        if (lm.from) {
+          setLastAnimatedMove({
+            from: lm.from,
+            to: lm.to,
+            rookFrom: lm.rookFrom,
+            rookTo: lm.rookTo,
+            key: Date.now() + Math.random(),
+          });
+        } else {
+          setLastAnimatedMove(null);
+        }
       }
 
       if (nextSnap.isGameOver) {
@@ -843,11 +846,11 @@ function PlayOnlineContent() {
         }, 1000);
       } else if (nextSnap.inCheck) {
         playSound("move-check");
-      } else if (lastMove?.promotion) {
+      } else if (lm?.wasPromotion) {
         playSound("promote");
-      } else if (lastMove && (lastMove.flags.includes("k") || lastMove.flags.includes("q"))) {
+      } else if (lm?.wasCastle) {
         playSound("castle");
-      } else if (lastMove?.captured) {
+      } else if (lm?.wasCapture) {
         playSound("capture");
       } else {
         playSound("move-opponent");
@@ -1951,6 +1954,31 @@ function PlayOnlineContent() {
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
+                    {variantSnapshot.variant === "crazyhouse" && (
+                      <div className="flex items-center gap-1" data-testid="opponent-crazyhouse-pocket">
+                        {(["p", "n", "b", "r", "q"] as DropPieceSymbol[]).map((sym) => {
+                          const oppSide = isAmIWhite ? "b" : "w";
+                          const count = variantSnapshot.pockets[oppSide][sym] ?? 0;
+                          if (count <= 0) return null;
+                          return (
+                            <div
+                              key={sym}
+                              className="relative w-7 h-7 rounded-md border bg-[var(--surface-alt)] border-[var(--border)] flex items-center justify-center opacity-85"
+                              title={`Opponent reserve ${sym.toUpperCase()} (${count})`}
+                            >
+                              <span className="w-5 h-5 block">
+                                {getPieceIcon(isAmIWhite ? sym : sym.toUpperCase(), pieceTheme)}
+                              </span>
+                              {count > 1 && (
+                                <span className="absolute -top-1 -right-1 text-[9px] font-bold px-1 rounded-full bg-[var(--surface)] border border-[var(--border)] text-[var(--text-primary)] tabular-nums">
+                                  {count}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                     <div className={`px-3 py-0.5 border rounded-lg font-mono tabular-nums font-bold text-[14px] shadow-inner w-[72px] text-center transition-colors ${
                       !isMyTurnFn() && gameState.status === "in_progress"
                         ? "bg-[var(--text-primary)] text-[var(--bg)] border-[var(--text-primary)]"

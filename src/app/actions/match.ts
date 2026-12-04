@@ -2,7 +2,7 @@
 
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { calculateNewRating } from "@/lib/glicko";
-import { replayVariantGame, parsePgnData } from "@/lib/chess/variants";
+import { replayVariantGame, parsePgnData, generateChess960Fen } from "@/lib/chess/variants";
 
 export interface MatchmakingOptions {
   timeControl?: string;
@@ -93,6 +93,20 @@ export async function findOrCreateMatch(
   if (error) {
     console.error("Matchmaking error:", error);
     throw new Error("Failed to join matchmaking queue.");
+  }
+
+  // If creator queued a public Chess960 match, seed an official randomized Chess960 FEN while waiting
+  if (matchId && variant === "chess960") {
+    const c960Fen = generateChess960Fen();
+    await supabase
+      .from("matches")
+      .update({
+        initial_fen: c960Fen,
+        pgn: `[Variant "chess960"]\n[FEN "${c960Fen}"]\n[SetUp "1"]\n\n`,
+      })
+      .eq("id", matchId)
+      .eq("status", "waiting")
+      .is("initial_fen", null);
   }
 
   return { matchId: matchId as string };
