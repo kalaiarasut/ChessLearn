@@ -19,7 +19,9 @@ import { useRealtimeMatch } from "@/hooks/useRealtimeMatch";
 import { useMatchMediaRTC } from "@/hooks/useMatchMediaRTC";
 import { PingIndicator } from "@/components/play/PingIndicator";
 import { FaceVideoBox } from "@/components/play/FaceVideoBox";
+import { BughouseArena } from "@/components/play/BughouseArena";
 import { findOrCreateMatch, createFriendMatch, joinFriendMatch, syncGameState, commitOnlineMove, setChatStatus, cancelOpenMatch } from "@/app/actions/match";
+import { findOrCreateBughouseMatch } from "@/app/actions/bughouse";
 import {
   replayVariantGame,
   applyVariantMove,
@@ -42,7 +44,7 @@ const VARIANTS: Array<{ id: string; label: string; desc: string; disabled?: bool
   { id: "chess960", label: "Chess960", desc: "Randomized back rank starting position." },
   { id: "kingOfTheHill", label: "King of the Hill", desc: "Bring your king to the center squares (d4, d5, e4, e5) to win." },
   { id: "crazyhouse", label: "Crazyhouse", desc: "Captured pieces can be dropped back onto the board." },
-  { id: "bughouse", label: "Bughouse", desc: "Requires 2v2 team queues (coming soon).", disabled: true, badge: "2v2 Soon" },
+  { id: "bughouse", label: "Bughouse", desc: "2v2 team chess: captures pass to your partner's reserve.", badge: "2v2" },
   { id: "3check", label: "3-Check", desc: "Check the opponent's king 3 times to win." },
   { id: "atomic", label: "Atomic", desc: "Captures cause explosions that destroy surrounding pieces." },
   { id: "horde", label: "Horde", desc: "Black has a normal army, White has 36 pawns." },
@@ -297,6 +299,7 @@ function PlayOnlineContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const matchId = searchParams.get("matchId");
+  const bughouseId = searchParams.get("bughouseId");
   // `invite=1` is appended by GlobalInviteListener when a friend invite is accepted
   const isFriendInviteParam = searchParams.get("invite") === "1";
   
@@ -1791,7 +1794,18 @@ function PlayOnlineContent() {
   }, [game.history().length, inGameTab]);
 
   return (
-    <main className={`${isInGame ? 'h-[100dvh] max-h-[100dvh] overflow-hidden' : 'min-h-screen overflow-x-hidden'} bg-[var(--bg)] transition-colors duration-700 font-sans flex flex-col items-center`}>
+    <>
+      {bughouseId ? (
+        <BughouseArena
+          bughouseId={bughouseId}
+          userId={userId}
+          boardTheme={boardTheme}
+          pieceTheme={pieceTheme}
+          playSound={playSound}
+          onOpenSettings={() => setIsSettingsOpen(true)}
+        />
+      ) : (
+        <main className={`${isInGame ? 'h-[100dvh] max-h-[100dvh] overflow-hidden' : 'min-h-screen overflow-x-hidden'} bg-[var(--bg)] transition-colors duration-700 font-sans flex flex-col items-center`}>
       {!isInGame && <Navbar />}
       {isInGame && <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />}
       
@@ -2905,6 +2919,30 @@ function PlayOnlineContent() {
                       if (!userId) return router.push("/login");
                       try {
                         setIsSearching(true);
+                        if (selectedVariant === "bughouse") {
+                          const bh = await findOrCreateBughouseMatch({
+                            timeControl: selectedTimeControl,
+                            isRated,
+                          });
+                          if ("error" in bh && bh.error === "needs_onboarding") {
+                            router.push("/onboarding");
+                          } else if ("error" in bh && bh.error === "self_in_game") {
+                            toast.error(bh.message || "You are already in another active game.", {
+                              action: {
+                                label: "Rejoin",
+                                onClick: () =>
+                                  router.push(
+                                    "bughouseId" in bh && bh.bughouseId
+                                      ? `/play/online?bughouseId=${bh.bughouseId}`
+                                      : `/play/online?matchId=${(bh as any).matchId}`
+                                  ),
+                              },
+                            });
+                          } else if ("bughouseId" in bh && bh.bughouseId) {
+                            router.push(`/play/online?bughouseId=${bh.bughouseId}`);
+                          }
+                          return;
+                        }
                         const result = await findOrCreateMatch({
                           timeControl: selectedTimeControl,
                           variant: selectedVariant === "custom" ? "standard" : selectedVariant,
@@ -3129,6 +3167,8 @@ function PlayOnlineContent() {
           
         </div>
       </div>
+        </main>
+      )}
 
       {/* Settings Modal Component */}
       {isSettingsOpen && (
@@ -3329,6 +3369,6 @@ function PlayOnlineContent() {
         </div>
       )}
 
-    </main>
+    </>
   );
 }

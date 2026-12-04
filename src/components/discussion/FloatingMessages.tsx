@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { MessageSquare, X, Send, ChevronLeft, MoreHorizontal, Maximize2, Minimize2 } from 'lucide-react';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
@@ -33,6 +33,22 @@ export function FloatingMessages() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
   const [newMessage, setNewMessage] = useState('');
+  const [hiddenInMatch, setHiddenInMatch] = useState(false);
+
+  useEffect(() => {
+    const sync = () => {
+      setHiddenInMatch(Boolean((window as any).__chessifyActiveMatchId));
+    };
+    sync();
+    window.addEventListener('chessify:match-active', sync);
+    const id = setInterval(sync, 500);
+    return () => {
+      window.removeEventListener('chessify:match-active', sync);
+      clearInterval(id);
+    };
+  }, []);
+
+  if (hiddenInMatch) return null;
 
   const handleOpenConversation = (conv: Conversation) => {
     setActiveConversation(conv);
