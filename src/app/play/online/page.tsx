@@ -4,7 +4,7 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import Navbar from "@/components/ui/Navbar";
 import { Chess, type Square } from "chess.js";
 import { 
-  Rocket, Zap, Clock, Sun, Settings, ArrowLeft, Moon, LayoutGrid, Users, Handshake, Bot, Info, ChevronDown, ChevronUp, Bomb, Swords, Flag, User, SkipBack, SkipForward, ChevronLeft, ChevronRight, MessageSquare, Palette, Gamepad2, Volume2, Monitor, Shield, Crown, RotateCcw, LineChart, Video, VideoOff, Mic, MicOff
+  Rocket, Zap, Clock, Sun, Settings, ArrowLeft, Moon, LayoutGrid, Users, Handshake, Bot, Info, ChevronDown, ChevronUp, Bomb, Swords, Flag, User, SkipBack, SkipForward, ChevronLeft, ChevronRight, MessageSquare, Palette, Gamepad2, Volume2, Monitor, Shield, Crown, RotateCcw, LineChart, Video, VideoOff, Mic, MicOff, Plus, TrendingUp
 } from "lucide-react";
 import themeManifest from "@/data/themeManifest.json";
 import { useTheme } from "@/lib/theme-context";
@@ -19,7 +19,17 @@ import { useRealtimeMatch } from "@/hooks/useRealtimeMatch";
 import { useMatchMediaRTC } from "@/hooks/useMatchMediaRTC";
 import { PingIndicator } from "@/components/play/PingIndicator";
 import { FaceVideoBox } from "@/components/play/FaceVideoBox";
-import { findOrCreateMatch, createFriendMatch, joinFriendMatch, syncGameState, setChatStatus, cancelOpenMatch } from "@/app/actions/match";
+import { findOrCreateMatch, createFriendMatch, joinFriendMatch, syncGameState, commitOnlineMove, setChatStatus, cancelOpenMatch } from "@/app/actions/match";
+import {
+  replayVariantGame,
+  applyVariantMove,
+  getVariantLegalMoves,
+  getVariantLegalDropSquares,
+  buildVariantPgn,
+  normalizeVariantId,
+  type VariantGameSnapshot,
+  type DropPieceSymbol,
+} from "@/lib/chess/variants";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { DEFAULT_CLIENT_PREFERENCES, loadClientPreferences, saveClientPreferences } from "@/lib/client-preferences";
 import { useDisplayPreferences } from "@/lib/display-preferences-context";
@@ -28,17 +38,16 @@ import { showAchievement } from "@/components/ui/AchievementToast";
 import { evaluateMoveAchievements, evaluateGameEndAchievements } from "@/lib/chess/achievement-engine";
 import { toast } from "sonner";
 
-const VARIANTS = [
+const VARIANTS: Array<{ id: string; label: string; desc: string; disabled?: boolean; badge?: string }> = [
   { id: "chess960", label: "Chess960", desc: "Randomized back rank starting position." },
   { id: "kingOfTheHill", label: "King of the Hill", desc: "Bring your king to the center squares (d4, d5, e4, e5) to win." },
   { id: "crazyhouse", label: "Crazyhouse", desc: "Captured pieces can be dropped back onto the board." },
-  { id: "bughouse", label: "Bughouse", desc: "Team variant where captured pieces are passed to your partner." },
+  { id: "bughouse", label: "Bughouse", desc: "Requires 2v2 team queues (coming soon).", disabled: true, badge: "2v2 Soon" },
   { id: "3check", label: "3-Check", desc: "Check the opponent's king 3 times to win." },
   { id: "atomic", label: "Atomic", desc: "Captures cause explosions that destroy surrounding pieces." },
   { id: "horde", label: "Horde", desc: "Black has a normal army, White has 36 pawns." },
   { id: "racingKings", label: "Racing Kings", desc: "Race your king to the 8th rank to win." },
   { id: "custom", label: "Custom Position / Odds", desc: "Play from a custom starting position or with material odds." },
-
 ];
 
 const VARIANT_ICONS: Record<string, { file?: string, Icon?: any, color: string }> = {
@@ -336,9 +345,11 @@ function PlayOnlineContent() {
   const [activeSelfMatchId, setActiveSelfMatchId] = useState<string | null>(null);
   const [moveTimes, setMoveTimes] = useState<number[]>([]);
   const [lastMoveTimestamp, setLastMoveTimestamp] = useState<number>(Date.now());
-  const [ratingRangeEnabled, setRatingRangeEnabled] = useState(false);
-  const [ratingMin, setRatingMin] = useState(-50);
-  const [ratingMax, setRatingMax] = useState(50);
+  const [ratingMinOffset, setRatingMinOffset] = useState<number | null>(null);
+  const [ratingMaxOffset, setRatingMaxOffset] = useState<number | null>(null);
+  const [colorPref, setColorPref] = useState<"random" | "white" | "black">("random");
+  const [abortTimer, setAbortTimer] = useState<number | null>(null);
+  const abortTriggeredRef = useRef(false);
 
   // Prefetch friends/social data and check if player has an active in-progress game
   useEffect(() => {
@@ -433,23 +444,62 @@ function PlayOnlineContent() {
 
   const [myClock, setMyClock] = useState(() => parseTimeControl(null));
   const [opponentClock, setOpponentClock] = useState(() => parseTimeControl(null));
+  const myClockRef = useRef(myClock);
+  const opponentClockRef = useRef(opponentClock);
+  myClockRef.current = myClock;
+  opponentClockRef.current = opponentClock;
   const clockInitialized = useRef(false);
   const timeoutHandledRef = useRef(false);
 
   useEffect(() => {
     if (!isMatchLoading && matchId && !clockInitialized.current) {
-      const ms = parseTimeControl(gameState.timeControl);
-      setMyClock(ms);
-      setOpponentClock(ms);
+      const defaultMs = parseTimeControl(gameState.timeControl);
+      const amIWhite = Boolean(userId && gameState.whitePlayerId === userId);
+      const dbWhite = gameState.whiteTimeMs ?? defaultMs;
+      const dbBlack = gameState.blackTimeMs ?? defaultMs;
+
+      let wMs = dbWhite;
+      let bMs = dbBlack;
+      const parsedTokens = gameState.pgn
+        ? gameState.pgn.replace(/\[[^\]]*\]/g, " ").trim()
+        : "";
+      const hasMoves = parsedTokens.length > 0 && gameState.status === "in_progress";
+      if (hasMoves && gameState.lastMoveAt) {
+        const elapsed = Math.max(0, Date.now() - Date.parse(gameState.lastMoveAt));
+        const activeSnap = replayVariantGame({
+          variant: gameState.variant,
+          initialFen: gameState.initialFen,
+          pgn: gameState.pgn,
+        });
+        if (activeSnap.turn === "w") wMs = Math.max(0, wMs - elapsed);
+        else bMs = Math.max(0, bMs - elapsed);
+      }
+
+      setMyClock(amIWhite ? wMs : bMs);
+      setOpponentClock(amIWhite ? bMs : wMs);
       clockInitialized.current = true;
     }
-  }, [isMatchLoading, matchId, gameState.timeControl, parseTimeControl]);
+  }, [
+    isMatchLoading,
+    matchId,
+    userId,
+    gameState.whitePlayerId,
+    gameState.timeControl,
+    gameState.whiteTimeMs,
+    gameState.blackTimeMs,
+    gameState.lastMoveAt,
+    gameState.pgn,
+    gameState.variant,
+    gameState.initialFen,
+    gameState.status,
+    parseTimeControl,
+  ]);
 
   const isMyTurnFn = () => {
     if (!matchId) return true;
     if (gameState.status !== "in_progress") return false;
-    if (game.turn() === 'w' && userId !== gameState.whitePlayerId) return false;
-    if (game.turn() === 'b' && userId !== gameState.blackPlayerId) return false;
+    if (variantSnapshot.turn === 'w' && userId !== gameState.whitePlayerId) return false;
+    if (variantSnapshot.turn === 'b' && userId !== gameState.blackPlayerId) return false;
     return true;
   };
 
@@ -606,29 +656,19 @@ function PlayOnlineContent() {
 
   const renderMove = (san: string, isWhite: boolean) => {
     if (!san) return null;
-    const pieceMatch = san.match(/^[NBRQK]/);
-    const pieceLetter = pieceMatch ? pieceMatch[0] : null;
-    const rest = pieceMatch ? san.slice(1) : san;
-    
-    // Generate a visually plausible fake time for demonstration
-    let hash = 0;
-    for (let i = 0; i < san.length; i++) hash = san.charCodeAt(i) + ((hash << 5) - hash);
-    const timeNum = 0.5 + (Math.abs(hash) % 75) / 10;
-    const fakeTime = timeNum.toFixed(1);
-    const barWidth = Math.max(8, Math.min(24, (timeNum / 5) * 24)); // Bar scales with time, up to 24px
+    const isDrop = san.includes("@");
+    const pieceMatch = isDrop ? san.match(/^([PNBRQK])@/) : san.match(/^[NBRQK]/);
+    const pieceLetter = pieceMatch ? pieceMatch[1] || pieceMatch[0] : null;
+    const rest = isDrop ? san.slice(1) : pieceMatch ? san.slice(1) : san;
 
     return (
-      <div className="flex items-center w-full">
+      <div className="flex items-center w-full gap-1">
         {pieceLetter && (
-          <div className="w-3.5 h-3.5 flex items-center justify-center shrink-0 -ml-0.5 mr-0.5 opacity-80">
+          <div className="w-3.5 h-3.5 flex items-center justify-center shrink-0 opacity-85">
             {getPieceIcon(isWhite ? pieceLetter : pieceLetter.toLowerCase(), pieceTheme)}
           </div>
         )}
-        <span className={pieceLetter ? "mt-[2px]" : ""}>{rest}</span>
-        <div className="ml-auto flex items-center gap-1.5 opacity-60">
-          <div className={`h-1.5 ${isWhite ? 'bg-[var(--text-primary)]' : 'bg-[var(--text-muted)]'} rounded-[1px]`} style={{ width: `${barWidth}px` }} />
-          <span className="text-[10px] text-[var(--text-muted)] font-mono">{fakeTime}s</span>
-        </div>
+        <span className="tabular-nums">{rest}</span>
       </div>
     );
   };
@@ -669,8 +709,14 @@ function PlayOnlineContent() {
 
   // Board State
   const [game, setGame] = useState(new Chess());
+  const [variantSnapshot, setVariantSnapshot] = useState<VariantGameSnapshot>(() =>
+    replayVariantGame({ variant: "standard" })
+  );
+  const [selectedDropPiece, setSelectedDropPiece] = useState<DropPieceSymbol | null>(null);
   const gameRef = useRef(game);
   gameRef.current = game;
+  const variantSnapshotRef = useRef(variantSnapshot);
+  variantSnapshotRef.current = variantSnapshot;
   const turnMetaRef = useRef({
     matchId,
     status: gameState.status,
@@ -696,12 +742,12 @@ function PlayOnlineContent() {
       lastTime = now;
 
       const meta = turnMetaRef.current;
-      const g = gameRef.current;
+      const g = variantSnapshotRef.current;
       const myTurn = !meta.matchId
         ? true
         : meta.status !== "in_progress"
           ? false
-          : !((g.turn() === 'w' && meta.userId !== meta.whitePlayerId) || (g.turn() === 'b' && meta.userId !== meta.blackPlayerId));
+          : !((g.turn === 'w' && meta.userId !== meta.whitePlayerId) || (g.turn === 'b' && meta.userId !== meta.blackPlayerId));
 
       if (myTurn) {
         setMyClock(prev => {
@@ -714,7 +760,7 @@ function PlayOnlineContent() {
             timeoutHandledRef.current = true;
             const oppId = meta.userId === meta.whitePlayerId ? meta.blackPlayerId : meta.whitePlayerId;
             if (oppId) {
-              const pgnNow = g.pgn();
+              const pgnNow = buildVariantPgn(g.variant, g.initialFen, g.history);
               setTimeout(() => {
                 playSound("game-end");
                 sendGameOver("finished", oppId, "by Timeout", pgnNow);
@@ -736,43 +782,47 @@ function PlayOnlineContent() {
     return g.board().map(row => row.map(p => p ? `${p.color}${p.type}` : null));
   });
 
-  // Sync network state to local board + play opponent move sound
+  // Sync network state (all variants + initialFen + moves) to local board and trigger move audio
   useEffect(() => {
-    const targetPgn = gameState.pgn;
+    const targetPgn = gameState.pgn || "";
+    const targetVariant = normalizeVariantId(gameState.variant);
     const targetFen = gameState.initialFen;
 
-    if (!targetPgn && targetFen && game.history().length === 0 && game.fen() !== targetFen) {
-      try {
-        const newGame = new Chess(targetFen);
-        setGame(newGame);
-        setBoardState(newGame.board().map(row => row.map(p => p ? (p.color === 'w' ? p.type.toUpperCase() : p.type) : null)));
-      } catch (e) {
-        console.error("Failed to load initialFen:", e);
-      }
+    const currentPgn = buildVariantPgn(
+      variantSnapshotRef.current.variant,
+      variantSnapshotRef.current.initialFen,
+      variantSnapshotRef.current.history
+    );
+
+    if (
+      targetVariant === variantSnapshotRef.current.variant &&
+      targetPgn === currentPgn &&
+      (!targetFen || targetFen === variantSnapshotRef.current.initialFen)
+    ) {
       return;
     }
 
-    if (targetPgn && targetPgn !== game.pgn()) {
-      const prevLen = game.history().length;
-      const newGame = new Chess();
-      try {
-        newGame.loadPgn(targetPgn);
-      } catch (e) {
-        console.error("Failed to load PGN:", e);
-        return;
-      }
+    const prevLen = variantSnapshotRef.current.history.length;
+    const nextSnap = replayVariantGame({
+      variant: targetVariant,
+      initialFen: targetFen,
+      pgn: targetPgn,
+    });
 
-      const history = newGame.history({ verbose: true });
-      if (history.length > prevLen && prevLen > 0) {
-        setOpponentClock(prev => prev + getIncrementMs(gameState.timeControl));
-      }
+    if (nextSnap.history.length > prevLen && prevLen > 0) {
+      setOpponentClock(prev => prev + getIncrementMs(gameState.timeControl));
+    }
 
-      setGame(newGame);
-      setBoardState(newGame.board().map(row => row.map(p => p ? (p.color === 'w' ? p.type.toUpperCase() : p.type) : null)));
+    setVariantSnapshot(nextSnap);
+    setGame(nextSnap.chess);
+    setBoardState(
+      nextSnap.board.map(row => row.map(p => (p ? (p.color === "w" ? p.type.toUpperCase() : p.type) : null)))
+    );
 
-      // Show last move highlight + smooth slide animation
-      if (history.length > 0) {
-        const lastMove = history[history.length - 1];
+    if (nextSnap.history.length > prevLen && nextSnap.history.length > 0) {
+      const verbose = nextSnap.chess.history({ verbose: true });
+      const lastMove = verbose[verbose.length - 1];
+      if (lastMove) {
         setDisplayLastMove({ from: lastMove.from, to: lastMove.to });
         const rook = getCastleRookSquares(lastMove);
         setLastAnimatedMove({
@@ -783,29 +833,28 @@ function PlayOnlineContent() {
         });
       }
 
-      // Play appropriate sound for opponent's move
-      if (newGame.isGameOver()) {
+      if (nextSnap.isGameOver) {
         playSound("game-end");
         setTimeout(() => {
-          if (newGame.isCheckmate()) {
+          if (nextSnap.chess.isCheckmate()) {
             const epicAch = ACHIEVEMENTS.find(a => a.title === "The Immortal King") || ACHIEVEMENTS[0];
             showAchievement(epicAch as any);
           }
         }, 1000);
-      } else if (newGame.inCheck()) {
+      } else if (nextSnap.inCheck) {
         playSound("move-check");
-      } else if (history.length > 0 && history[history.length - 1].promotion) {
+      } else if (lastMove?.promotion) {
         playSound("promote");
-      } else if (history.length > 0 && (history[history.length - 1].flags.includes("k") || history[history.length - 1].flags.includes("q"))) {
+      } else if (lastMove && (lastMove.flags.includes("k") || lastMove.flags.includes("q"))) {
         playSound("castle");
-      } else if (history.length > 0 && history[history.length - 1].captured) {
+      } else if (lastMove?.captured) {
         playSound("capture");
       } else {
         playSound("move-opponent");
       }
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameState.pgn, gameState.initialFen]);
+  }, [gameState.pgn, gameState.initialFen, gameState.variant]);
   
   const [isBoardFlipped, setIsBoardFlipped] = useState(false);
   
@@ -822,9 +871,13 @@ function PlayOnlineContent() {
   useEffect(() => {
     setIsInGame(false);
     setIsFriendInvite(isFriendInviteParam);
-    const fresh = new Chess();
-    setGame(fresh);
-    setBoardState(fresh.board().map(row => row.map(p => p ? (p.color === 'w' ? p.type.toUpperCase() : p.type) : null)));
+    const freshSnap = replayVariantGame({ variant: "standard" });
+    setVariantSnapshot(freshSnap);
+    setGame(freshSnap.chess);
+    setBoardState(freshSnap.board.map(row => row.map(p => p ? (p.color === 'w' ? p.type.toUpperCase() : p.type) : null)));
+    setSelectedDropPiece(null);
+    abortTriggeredRef.current = false;
+    setAbortTimer(null);
     setDisplayLastMove(null);
     setLastAnimatedMove(null);
     setSelectedSquare(null);
@@ -1152,11 +1205,56 @@ function PlayOnlineContent() {
     syncGameState(matchId, game.pgn(), 'abandoned', userId);
   }, [isInGame, matchId, userId, gameState.status, gameState.opponentOnline, gameState.whitePlayerId, gameState.blackPlayerId, abandonTimer, playSound, sendGameOver, game]);
 
+  // Chess.com-style move-1 abort countdown when both players are connected and first full move hasn't completed
+  useEffect(() => {
+    if (
+      !isInGame ||
+      gameState.status !== "in_progress" ||
+      !gameState.opponentOnline ||
+      variantSnapshot.history.length >= 2
+    ) {
+      setAbortTimer(null);
+      return;
+    }
+    const baseMs = parseTimeControl(gameState.timeControl);
+    const initialAbortSec = baseMs <= 2 * 60 * 1000 ? 20 : baseMs < 10 * 60 * 1000 ? 30 : 60;
+    setAbortTimer(initialAbortSec);
+    const iv = setInterval(() => {
+      setAbortTimer(prev => {
+        if (prev === null || prev <= 0) {
+          clearInterval(iv);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [isInGame, gameState.status, gameState.opponentOnline, variantSnapshot.history.length, gameState.timeControl, parseTimeControl]);
+
+  useEffect(() => {
+    if (
+      !isInGame ||
+      !matchId ||
+      !userId ||
+      gameState.status !== "in_progress" ||
+      !gameState.opponentOnline ||
+      variantSnapshot.history.length >= 2 ||
+      abortTimer !== 0 ||
+      abortTriggeredRef.current
+    ) {
+      return;
+    }
+    abortTriggeredRef.current = true;
+    const pgnNow = buildVariantPgn(variantSnapshot.variant, variantSnapshot.initialFen, variantSnapshot.history);
+    sendGameOver("aborted", null, "Game Aborted", pgnNow);
+    syncGameState(matchId, pgnNow, "aborted", null);
+  }, [isInGame, matchId, userId, gameState.status, gameState.opponentOnline, variantSnapshot, abortTimer, sendGameOver]);
+
   // ── Elo Toast ─────────────────────────────────────────────────────────────────
   const toastShownRef = useRef(false);
 
   useEffect(() => {
-    if ((gameState.status === 'finished' || (gameState.status === 'abandoned' && Boolean(gameState.winnerId))) && myProfile && userId && !toastShownRef.current) {
+    if ((gameState.status === 'finished' || (gameState.status === 'abandoned' && Boolean(gameState.winnerId))) && gameState.isRated && myProfile && userId && !toastShownRef.current) {
       toastShownRef.current = true;
       const timer = setTimeout(async () => {
         const { data } = await createSupabaseBrowserClient().from("profiles").select("rating").eq("id", userId).single();
@@ -1164,11 +1262,9 @@ function PlayOnlineContent() {
           const newRating = Math.round(data.rating);
           const diff = newRating - myProfile.rating;
           if (diff !== 0) {
-            import("sonner").then(({ toast }) => {
-              toast.success(`Rating Update: ${newRating} (${diff > 0 ? '+' : ''}${diff})`, {
-                icon: '📈',
-                duration: 5000,
-              });
+            toast.success(`Rating Update: ${newRating} (${diff > 0 ? '+' : ''}${diff})`, {
+              icon: <TrendingUp className="w-4 h-4 text-[var(--text-primary)]" />,
+              duration: 5000,
             });
             setMyProfile(prev => prev ? { ...prev, rating: newRating } : prev);
           }
@@ -1176,16 +1272,13 @@ function PlayOnlineContent() {
       }, 2000);
       return () => clearTimeout(timer);
     }
-  }, [gameState.status, myProfile, userId]);
+  }, [gameState.status, gameState.isRated, myProfile, userId]);
 
   // ── Game Over Reason ──────────────────────────────────────────────────────────
   const getGameOverReasonLabel = () => {
+    if (gameState.status === 'aborted') return 'Game Aborted';
     if (gameState.status === 'abandoned') return 'by Abandonment';
-    if (game.isCheckmate()) return 'by Checkmate';
-    if (game.isStalemate()) return 'by Stalemate';
-    if (game.isThreefoldRepetition()) return 'by Repetition';
-    if (game.isInsufficientMaterial()) return 'by Insufficient Material';
-    if (game.isDraw()) return 'by Draw';
+    if (variantSnapshot.gameOverReason) return variantSnapshot.gameOverReason;
     if (gameState.gameOverReason) return gameState.gameOverReason;
     if (gameState.status === 'finished' && gameState.winnerId) return 'by Resignation';
     if (gameState.status === 'finished' && !gameState.winnerId) return 'by Agreement';
@@ -1439,123 +1532,176 @@ function PlayOnlineContent() {
     setSoundEnabled(enabled);
   };
 
-  const updateBoard = (g: Chess) => {
-    setBoardState(g.board().map(row => row.map(p => p ? (p.color === 'w' ? p.type.toUpperCase() : p.type) : null)));
+  const updateBoardFromSnapshot = (snap: VariantGameSnapshot) => {
+    setVariantSnapshot(snap);
+    setGame(snap.chess);
+    setBoardState(
+      snap.board.map(row => row.map(p => (p ? (p.color === "w" ? p.type.toUpperCase() : p.type) : null)))
+    );
   };
 
-  const makeMove = (sourceSquare: Square, targetSquare: Square, promotionPiece = 'q', skipSlide = false) => {
-    try {
-      const moves = game.moves({ verbose: true });
-      const move = moves.find(m => m.from === sourceSquare && m.to === targetSquare);
-      
-      if (move) {
-        // Auto-promote to Queen for simplicity
-        const moveResult = game.move({ from: sourceSquare, to: targetSquare, promotion: promotionPiece });
-        if (moveResult) {
-          const inc = evaluateMoveAchievements(moveResult, userId === gameState.whitePlayerId);
-          for (const [title, val] of Object.entries(inc)) {
-            gamificationIncrementsRef.current[title] = (gamificationIncrementsRef.current[title] || 0) + val;
-            const baseline = gamificationState[title];
-            if (baseline && !baseline.unlocked) {
-              const currentProgress = baseline.current + gamificationIncrementsRef.current[title];
-              if (currentProgress === baseline.max) {
-                 const achInfo = ACHIEVEMENTS.find(a => a.title === title);
-                 if (achInfo) {
-                   showAchievement(achInfo as any);
-                   setGamificationState(prev => ({
-                     ...prev,
-                     [title]: { ...baseline, current: baseline.max, unlocked: true }
-                   }));
-                 }
-              }
-            }
-          }
+  const finalizeVariantMove = (
+    result: NonNullable<ReturnType<typeof applyVariantMove>>,
+    sourceSquare?: Square,
+    targetSquare?: Square,
+    skipSlide = false
+  ) => {
+    const moverWasWhite = variantSnapshot.turn === "w";
+    const verboseHistory = result.next.chess.history({ verbose: true });
+    const lastVerbose = verboseHistory[verboseHistory.length - 1];
 
-          updateBoard(game);
-          setDisplayLastMove({ from: sourceSquare, to: targetSquare });
-          if (!skipSlide) {
-            const rook = getCastleRookSquares(moveResult);
-            setLastAnimatedMove({
-              from: sourceSquare,
-              to: targetSquare,
-              ...rook,
-              key: Date.now() + Math.random(),
-            });
-          } else {
-            setLastAnimatedMove(null);
-          }
-          setSelectedSquare(null);
-          setLegalTargets([]);
-          setArrows([]);
-          setHighlightedSquares([]);
-          // Play appropriate sound
-          if (game.isGameOver()) {
-            playSound("game-end");
-            
-            const endInc = evaluateGameEndAchievements(game, userId === gameState.whitePlayerId);
-            for (const [title, val] of Object.entries(endInc)) {
-              gamificationIncrementsRef.current[title] = (gamificationIncrementsRef.current[title] || 0) + val;
+    if (lastVerbose) {
+      const inc = evaluateMoveAchievements(lastVerbose, userId === gameState.whitePlayerId);
+      for (const [title, val] of Object.entries(inc)) {
+        gamificationIncrementsRef.current[title] = (gamificationIncrementsRef.current[title] || 0) + val;
+        const baseline = gamificationState[title];
+        if (baseline && !baseline.unlocked) {
+          const currentProgress = baseline.current + gamificationIncrementsRef.current[title];
+          if (currentProgress === baseline.max) {
+            const achInfo = ACHIEVEMENTS.find(a => a.title === title);
+            if (achInfo) {
+              showAchievement(achInfo as any);
+              setGamificationState(prev => ({
+                ...prev,
+                [title]: { ...baseline, current: baseline.max, unlocked: true },
+              }));
             }
-
-            fetch('/api/gamification/progress', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ increments: gamificationIncrementsRef.current })
-            }).then(res => res.json()).then(data => {
-               if (data.newUnlocks) {
-                 data.newUnlocks.forEach((title: string, i: number) => {
-                    const achInfo = ACHIEVEMENTS.find(a => a.title === title);
-                    if (achInfo) {
-                      setTimeout(() => showAchievement(achInfo as any), i * 1500);
-                      setGamificationState(prev => ({
-                        ...prev,
-                        [title]: { current: achInfo.maxProgress || 1, max: achInfo.maxProgress || 1, unlocked: true }
-                      }));
-                    }
-                 });
-               }
-            }).catch(err => console.error(err));
-          } else if (game.inCheck()) {
-            playSound("move-check");
-          } else if (moveResult.promotion) {
-            playSound("promote");
-          } else if (moveResult.flags.includes("k") || moveResult.flags.includes("q")) {
-            playSound("castle");
-          } else if (moveResult.captured) {
-            playSound("capture");
-          } else {
-            playSound("move-self");
-          }
-          if (matchId) {
-            const incMs = getIncrementMs(gameState.timeControl);
-            if (incMs > 0) {
-              setMyClock(prev => prev + incMs);
-            }
-            const pgn = game.pgn();
-            sendMove(pgn);
-            const isGameOver = game.isGameOver();
-            let winnerId = null;
-            if (isGameOver && !game.isDraw()) {
-              winnerId = game.turn() === 'b' ? gameState.whitePlayerId : gameState.blackPlayerId;
-            }
-            if (isGameOver) {
-              sendGameOver('finished', winnerId, undefined, pgn);
-            }
-            syncGameState(matchId, pgn, isGameOver ? 'finished' : 'in_progress', winnerId);
           }
         }
       }
-    } catch (e) {
-      // Invalid move
+    }
+
+    updateBoardFromSnapshot(result.next);
+    if (sourceSquare && targetSquare) {
+      setDisplayLastMove({ from: sourceSquare, to: targetSquare });
+      if (!skipSlide) {
+        setLastAnimatedMove({
+          from: sourceSquare,
+          to: targetSquare,
+          rookFrom: result.rookFrom,
+          rookTo: result.rookTo,
+          key: Date.now() + Math.random(),
+        });
+      } else {
+        setLastAnimatedMove(null);
+      }
+    } else if (targetSquare) {
+      setDisplayLastMove({ from: targetSquare, to: targetSquare });
+      setLastAnimatedMove(null);
+    }
+
+    setSelectedSquare(null);
+    setSelectedDropPiece(null);
+    setLegalTargets([]);
+    setArrows([]);
+    setHighlightedSquares([]);
+
+    if (result.next.isGameOver) {
+      playSound("game-end");
+      const endInc = evaluateGameEndAchievements(result.next.chess, userId === gameState.whitePlayerId);
+      for (const [title, val] of Object.entries(endInc)) {
+        gamificationIncrementsRef.current[title] = (gamificationIncrementsRef.current[title] || 0) + val;
+      }
+      fetch("/api/gamification/progress", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ increments: gamificationIncrementsRef.current }),
+      })
+        .then(res => res.json())
+        .then(data => {
+          if (data.newUnlocks) {
+            data.newUnlocks.forEach((title: string, i: number) => {
+              const achInfo = ACHIEVEMENTS.find(a => a.title === title);
+              if (achInfo) {
+                setTimeout(() => showAchievement(achInfo as any), i * 1500);
+                setGamificationState(prev => ({
+                  ...prev,
+                  [title]: { current: achInfo.maxProgress || 1, max: achInfo.maxProgress || 1, unlocked: true },
+                }));
+              }
+            });
+          }
+        })
+        .catch(err => console.error(err));
+    } else if (result.next.inCheck) {
+      playSound("move-check");
+    } else if (result.wasPromotion) {
+      playSound("promote");
+    } else if (result.wasCastle) {
+      playSound("castle");
+    } else if (result.wasCapture) {
+      playSound("capture");
+    } else {
+      playSound("move-self");
+    }
+
+    if (matchId) {
+      const incMs = getIncrementMs(gameState.timeControl);
+      const nextMyMs = Math.max(0, Math.round(myClockRef.current + incMs));
+      const nextOppMs = Math.max(0, Math.round(opponentClockRef.current));
+      if (incMs > 0) {
+        setMyClock(nextMyMs);
+      }
+      const whiteTimeMs = moverWasWhite ? nextMyMs : nextOppMs;
+      const blackTimeMs = moverWasWhite ? nextOppMs : nextMyMs;
+
+      sendMove(result.pgn, result.token, { whiteTimeMs, blackTimeMs });
+
+      if (result.next.isGameOver) {
+        let winnerId: string | null = null;
+        if (result.next.winnerColor === "w") winnerId = gameState.whitePlayerId;
+        else if (result.next.winnerColor === "b") winnerId = gameState.blackPlayerId;
+        sendGameOver("finished", winnerId, result.next.gameOverReason ?? undefined, result.pgn);
+        syncGameState(matchId, result.pgn, "finished", winnerId);
+      } else {
+        commitOnlineMove(matchId, result.pgn, whiteTimeMs, blackTimeMs);
+      }
     }
   };
 
+  const makeMove = (sourceSquare: Square, targetSquare: Square, promotionPiece = 'q', skipSlide = false) => {
+    const res = applyVariantMove(variantSnapshot, {
+      type: "move",
+      from: sourceSquare,
+      to: targetSquare,
+      promotion: promotionPiece as any,
+    });
+    if (res) {
+      finalizeVariantMove(res, sourceSquare, targetSquare, skipSlide);
+    }
+  };
+
+  const handleDropPieceOnSquare = (targetSquare: Square) => {
+    if (!selectedDropPiece) return false;
+    const res = applyVariantMove(variantSnapshot, {
+      type: "drop",
+      piece: selectedDropPiece,
+      to: targetSquare,
+    });
+    if (res) {
+      finalizeVariantMove(res, undefined, targetSquare, true);
+      return true;
+    }
+    playSound("illegal");
+    setSelectedDropPiece(null);
+    setLegalTargets([]);
+    return false;
+  };
 
   const handleSquareClick = (square: Square) => {
     if (onlinePreferences.moveMethod === "drag") return;
     if (!isMyTurnFn()) return;
     setArrows([]);
     setHighlightedSquares([]);
+
+    if (selectedDropPiece) {
+      if (legalTargets.includes(square)) {
+        handleDropPieceOnSquare(square);
+        return;
+      }
+      setSelectedDropPiece(null);
+      setLegalTargets([]);
+    }
 
     if (selectedSquare === square) {
       setSelectedSquare(null);
@@ -1568,11 +1714,11 @@ function PlayOnlineContent() {
       return;
     }
 
-    const piece = game.get(square);
-    if (piece && piece.color === game.turn()) {
+    const piece = variantSnapshot.chess.get(square);
+    if (piece && piece.color === variantSnapshot.turn) {
       setSelectedSquare(square);
-      const moves = game.moves({ square, verbose: true });
-      setLegalTargets(moves.map(m => m.to as Square));
+      const moves = getVariantLegalMoves(variantSnapshot, square);
+      setLegalTargets(moves.map(m => m.to));
     } else {
       if (selectedSquare) {
         playSound("illegal");
@@ -1587,11 +1733,12 @@ function PlayOnlineContent() {
       e.preventDefault();
       return;
     }
-    const piece = game.get(square);
-    if (piece && piece.color === game.turn()) {
+    const piece = variantSnapshot.chess.get(square);
+    if (piece && piece.color === variantSnapshot.turn) {
+      setSelectedDropPiece(null);
       setDraggedSquare(square);
-      const moves = game.moves({ square, verbose: true });
-      setLegalTargets(moves.map(m => m.to as Square));
+      const moves = getVariantLegalMoves(variantSnapshot, square);
+      setLegalTargets(moves.map(m => m.to));
       
       const pieceImg = e.currentTarget.querySelector('img');
       if (pieceImg) {
@@ -1786,15 +1933,25 @@ function PlayOnlineContent() {
                           </span>
                         )}
                         {gameState.status === 'in_progress' && !gameState.opponentOnline && abandonTimer !== null && (
-                          <span data-testid="abandon-countdown" className="ml-1 text-[10px] font-semibold text-[var(--text-secondary)]">
+                          <span data-testid="abandon-countdown" className="ml-1 text-[10px] font-semibold text-[var(--text-secondary)] tabular-nums">
                             {abandonTimer > 0 ? `Auto-resign in ${abandonTimer}s` : "Auto-resigning..."}
+                          </span>
+                        )}
+                        {gameState.status === 'in_progress' && gameState.opponentOnline && variantSnapshot.history.length < 2 && abortTimer !== null && (
+                          <span data-testid="abort-countdown" className="ml-1 text-[10px] font-semibold text-[var(--text-muted)] tabular-nums">
+                            {abortTimer > 0 ? `Abort in ${abortTimer}s` : "Aborting..."}
+                          </span>
+                        )}
+                        {variantSnapshot.variant === "3check" && (
+                          <span className="ml-1 px-1.5 py-0.5 rounded bg-[var(--surface-alt)] border border-[var(--border)] text-[10px] font-bold text-[var(--text-secondary)] tabular-nums">
+                            Checks {variantSnapshot.checkCounts[isAmIWhite ? "b" : "w"]}/3
                           </span>
                         )}
                       </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <div className={`px-3 py-0.5 border rounded-lg font-mono font-bold text-[14px] shadow-inner w-[72px] text-center transition-colors ${
+                    <div className={`px-3 py-0.5 border rounded-lg font-mono tabular-nums font-bold text-[14px] shadow-inner w-[72px] text-center transition-colors ${
                       !isMyTurnFn() && gameState.status === "in_progress"
                         ? "bg-[var(--text-primary)] text-[var(--bg)] border-[var(--text-primary)]"
                         : "bg-[var(--bg-alt)] text-[var(--text-primary)] border-[var(--border-subtle)]"
@@ -1811,14 +1968,18 @@ function PlayOnlineContent() {
                   className="w-full h-full shadow-[0_15px_35px_rgba(0,0,0,0.15)] overflow-hidden border border-[var(--border)]"
                 >
                   <div className="w-full h-full grid grid-cols-8 grid-rows-8 relative" onContextMenu={(e) => e.preventDefault()}>
-                    {(gameState.status === 'finished' || gameState.status === 'abandoned') && (
+                    {(gameState.status === 'finished' || gameState.status === 'abandoned' || gameState.status === 'aborted') && (
                       <div className="absolute inset-0 z-[100] flex items-center justify-center bg-black/40 backdrop-blur-[2px] transition-opacity duration-500">
                         <div className="bg-[var(--surface)]/96 border border-[var(--border)] shadow-[0_8px_32px_rgba(0,0,0,0.6)] p-6 md:p-8 rounded-2xl flex flex-col items-center max-w-[85%] w-[340px] text-center transition-all duration-700 relative overflow-hidden">
                           <div className="w-16 h-16 rounded-full bg-[var(--surface-hover)] border border-[var(--border-subtle)] flex items-center justify-center mb-4 text-[#eab308] shadow-inner relative z-10">
                             <Crown className="w-8 h-8 drop-shadow-md" strokeWidth={2.5} />
                           </div>
                           <h2 className="text-2xl font-black text-[var(--text-primary)] tracking-wide mb-1 relative z-10">
-                            {gameState.winnerId ? (gameState.winnerId === userId ? "You Won!" : "You Lost") : "Draw"}
+                            {gameState.status === 'aborted'
+                              ? "Aborted"
+                              : gameState.winnerId
+                                ? (gameState.winnerId === userId ? "You Won!" : "You Lost")
+                                : "Draw"}
                           </h2>
                           <p className="text-[14px] text-[var(--text-secondary)] font-medium mb-8 relative z-10">
                             {getGameOverReasonLabel()}
@@ -1827,7 +1988,7 @@ function PlayOnlineContent() {
                           <div className="flex flex-col gap-3 w-full relative z-10">
                             {rematchOfferReceived ? (
                               <div className="flex flex-col gap-2 w-full">
-                                <div className="text-xs font-bold text-green-500">
+                                <div className="text-xs font-bold text-[var(--text-primary)] tabular-nums">
                                   Opponent wants to play again ({rematchOfferCountdown}s)
                                 </div>
                                 <div className="flex gap-2 w-full">
@@ -1843,7 +2004,7 @@ function PlayOnlineContent() {
                                       await sendRematchAccept(offerId);
                                       router.push(`/play/online?matchId=${offerId}&invite=1`);
                                     }}
-                                    className="pointer-events-auto flex-1 py-3 font-bold rounded-xl bg-green-600 hover:bg-green-500 text-white shadow-lg transition-all"
+                                    className="pointer-events-auto flex-1 py-3 font-bold rounded-xl bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] shadow-md transition-all tabular-nums"
                                   >
                                     Accept ({rematchOfferCountdown}s)
                                   </button>
@@ -1858,7 +2019,7 @@ function PlayOnlineContent() {
                                 </div>
                                 <div className="h-1 w-full bg-[var(--surface-alt)] rounded-full overflow-hidden">
                                   <div
-                                    className="h-full bg-green-500 transition-all duration-1000 linear"
+                                    className="h-full bg-[var(--cta-bg)] transition-all duration-1000 linear"
                                     style={{ width: `${(rematchOfferCountdown / 10) * 100}%` }}
                                   />
                                 </div>
@@ -1877,7 +2038,10 @@ function PlayOnlineContent() {
                                     rematchPgn,
                                     gameState.timeControl || undefined,
                                     gameState.variant || undefined,
-                                    gameState.initialFen || undefined
+                                    gameState.initialFen || undefined,
+                                    undefined,
+                                    gameState.isRated,
+                                    isAmIWhite ? "black" : "white"
                                   );
                                   if (rematchAbortedRef.current) {
                                     if (res.matchId) {
@@ -1919,7 +2083,12 @@ function PlayOnlineContent() {
                                     await sendRematchCancel(pendingId).catch(() => {});
                                     await cancelOpenMatch(pendingId).catch(() => {});
                                   }
-                                  const result = await findOrCreateMatch(gameState.timeControl || selectedTimeControl);
+                                  const result = await findOrCreateMatch({
+                                    timeControl: gameState.timeControl || selectedTimeControl,
+                                    variant: gameState.variant || (selectedVariant === "custom" ? "standard" : selectedVariant),
+                                    isRated: gameState.isRated,
+                                    colorPref,
+                                  });
                                   if (result.error === "needs_onboarding") {
                                     router.push("/onboarding");
                                   } else if (result.error === "self_in_game" && result.matchId) {
@@ -1967,12 +2136,12 @@ function PlayOnlineContent() {
                         const isLastMoveSquare = displayLastMove?.from === square || displayLastMove?.to === square;
                         const isDraggedSquare = draggedSquare === square;
                         const isDragOver = dragOverSquare === square;
-                        const squarePieceObj = game.get(square);
+                        const squarePieceObj = variantSnapshot.chess.get(square);
                         const isKingInCheck = Boolean(
                           matchId &&
-                          game.inCheck() &&
+                          variantSnapshot.inCheck &&
                           squarePieceObj?.type === "k" &&
-                          squarePieceObj?.color === game.turn()
+                          squarePieceObj?.color === variantSnapshot.turn
                         );
 
                         let slideDx = 0;
@@ -2168,11 +2337,59 @@ function PlayOnlineContent() {
                             <Mic className="w-2.5 h-2.5" />
                           </span>
                         )}
+                        {variantSnapshot.variant === "3check" && (
+                          <span className="ml-1 px-1.5 py-0.5 rounded bg-[var(--surface-alt)] border border-[var(--border)] text-[10px] font-bold text-[var(--text-secondary)] tabular-nums">
+                            Checks {variantSnapshot.checkCounts[isAmIWhite ? "w" : "b"]}/3
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <div className={`px-3 py-0.5 border rounded-lg font-mono font-bold text-[14px] shadow-inner w-[72px] text-center transition-colors ${
+                    {variantSnapshot.variant === "crazyhouse" && (
+                      <div className="flex items-center gap-1" data-testid="crazyhouse-pocket">
+                        {(["p", "n", "b", "r", "q"] as DropPieceSymbol[]).map((sym) => {
+                          const side = isAmIWhite ? "w" : "b";
+                          const count = variantSnapshot.pockets[side][sym] ?? 0;
+                          if (count <= 0) return null;
+                          const isSelected = selectedDropPiece === sym;
+                          return (
+                            <button
+                              key={sym}
+                              type="button"
+                              disabled={!isMyTurnFn()}
+                              onClick={() => {
+                                if (!isMyTurnFn()) return;
+                                if (isSelected) {
+                                  setSelectedDropPiece(null);
+                                  setLegalTargets([]);
+                                } else {
+                                  setSelectedSquare(null);
+                                  setSelectedDropPiece(sym);
+                                  setLegalTargets(getVariantLegalDropSquares(variantSnapshot, sym));
+                                }
+                              }}
+                              className={`relative w-7 h-7 rounded-md border flex items-center justify-center transition-colors ${
+                                isSelected
+                                  ? "bg-[var(--cta-bg)] border-[var(--border-hover)]"
+                                  : "bg-[var(--surface-alt)] border-[var(--border)] hover:bg-[var(--surface-hover)]"
+                              }`}
+                              title={`Drop ${sym.toUpperCase()} (${count})`}
+                            >
+                              <span className="w-5 h-5 block">
+                                {getPieceIcon(isAmIWhite ? sym.toUpperCase() : sym, pieceTheme)}
+                              </span>
+                              {count > 1 && (
+                                <span className="absolute -top-1 -right-1 text-[9px] font-bold px-1 rounded-full bg-[var(--cta-bg)] text-[var(--cta-text)] tabular-nums">
+                                  {count}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <div className={`px-3 py-0.5 border rounded-lg font-mono tabular-nums font-bold text-[14px] shadow-inner w-[72px] text-center transition-colors ${
                       isMyTurnFn() && gameState.status === "in_progress"
                         ? "bg-[var(--text-primary)] text-[var(--bg)] border-[var(--text-primary)]"
                         : "bg-[var(--bg-alt)] text-[var(--text-primary)] border-[var(--border-subtle)]"
@@ -2199,7 +2416,7 @@ function PlayOnlineContent() {
                   onClick={() => setActiveTab("new_game")}
                   className={`flex-1 py-4 px-6 flex flex-col items-center justify-center transition-colors relative ${activeTab === "new_game" ? "text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"}`}
                 >
-                  <div className="w-6 h-6 mb-1 rounded border-2 border-current flex items-center justify-center text-[14px] font-bold">+</div>
+                  <Plus className="w-5 h-5 mb-1 opacity-80" />
                   <span className="text-xs font-semibold">New Game</span>
                   {activeTab === "new_game" && <div className="absolute bottom-0 left-0 w-full h-[3px] bg-[var(--text-primary)]"></div>}
                 </button>
@@ -2267,24 +2484,23 @@ function PlayOnlineContent() {
               <div className="flex flex-col h-full">
                 <div className="px-3 py-2 border-b border-[var(--border)] bg-[var(--surface-alt)] flex justify-between items-center text-[12px] text-[var(--text-secondary)]">
                   <span className="truncate">{getOpening(game.pgn())}</span>
-                  <Info className="w-4 h-4 opacity-50 shrink-0 ml-2" />
                 </div>
                 <div className="flex-1 overflow-y-auto custom-scrollbar">
                   <div className="grid grid-cols-[28px_1fr_1fr] gap-x-1.5 gap-y-0.5 p-2">
-                    {game.history().reduce((result: string[][], move: string, index: number) => {
+                    {variantSnapshot.history.reduce((result: string[][], move: string, index: number) => {
                       if (index % 2 === 0) result.push([move]);
                       else result[result.length - 1].push(move);
                       return result;
                     }, []).map((pair: string[], idx: number) => (
                       <React.Fragment key={idx}>
-                        <div className="text-[var(--text-muted)] font-mono text-xs flex items-center justify-end pr-1 py-1 opacity-60">{idx + 1}.</div>
+                        <div className="text-[var(--text-muted)] font-mono tabular-nums text-xs flex items-center justify-end pr-1 py-1 opacity-60">{idx + 1}.</div>
                         <div className="px-2 py-1 rounded-md font-bold text-sm bg-[var(--surface-alt)] border border-[var(--border)] text-[var(--text-primary)] cursor-pointer hover:bg-[var(--surface-hover)] transition-colors flex items-center">{renderMove(pair[0], true)}</div>
                         {pair[1] ? (
                           <div className="px-2 py-1 rounded-md font-bold text-sm bg-[var(--surface-alt)] border border-[var(--border)] text-[var(--text-primary)] cursor-pointer hover:bg-[var(--surface-hover)] transition-colors flex items-center">{renderMove(pair[1], false)}</div>
                         ) : <div />}
                       </React.Fragment>
                     ))}
-                    {game.history().length === 0 && (
+                    {variantSnapshot.history.length === 0 && (
                       <div className="col-span-3 flex flex-col items-center justify-center py-12 text-[var(--text-muted)]">
                         <LayoutGrid className="w-8 h-8 mb-3 opacity-30" />
                         <p className="text-sm font-semibold">No moves yet</p>
@@ -2350,7 +2566,7 @@ function PlayOnlineContent() {
                 {!chatEnabled && !opponentChatRequested && !iChatRequested && (
                   <div className="flex flex-col items-center justify-center h-full gap-4 px-6 text-center">
                     <MessageSquare className="w-10 h-10 text-[var(--text-muted)] opacity-40" />
-                    <p className="text-[var(--text-secondary)] text-sm">Chat is locked by default. Send a request to start chatting.</p>
+                    <p className="text-[var(--text-secondary)] text-sm">Chat requires opponent approval.</p>
                     <button
                       onClick={handleRequestChat}
                       className="px-5 py-2 bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] rounded-xl font-bold text-sm transition-colors"
@@ -2426,7 +2642,7 @@ function PlayOnlineContent() {
                   <div className="space-y-2 text-sm">
                     <div className="flex justify-between text-[var(--text-secondary)]"><span>Variant</span><span className="font-bold text-[var(--text-primary)] capitalize">{gameState.variant ?? selectedVariant}</span></div>
                     <div className="flex justify-between text-[var(--text-secondary)]"><span>Time Control</span><span className="font-bold text-[var(--text-primary)]">{gameState.timeControl ?? selectedTimeControl}</span></div>
-                    <div className="flex justify-between text-[var(--text-secondary)]"><span>Rated</span><span className="font-bold text-[var(--text-primary)]">{isRated ? 'Yes' : 'No'}</span></div>
+                    <div className="flex justify-between text-[var(--text-secondary)]"><span>Rated</span><span className="font-bold text-[var(--text-primary)]">{gameState.isRated ? 'Yes' : 'No'}</span></div>
                   </div>
                 </div>
                 <button
@@ -2453,14 +2669,15 @@ function PlayOnlineContent() {
                         <Handshake className="w-8 h-8 text-[var(--cta-text)]" />
                       </div>
                       <h2 className="text-xl font-bold text-[var(--text-primary)] mb-2">
-                        {gameState.status === 'invite_only' ? 'Invite a Friend' : 'Match Found!'}
+                        {gameState.status === 'invite_only'
+                          ? 'Waiting for Friend'
+                          : gameState.status === 'waiting'
+                            ? 'Finding Opponent'
+                            : 'Match Connected'}
                       </h2>
 
                       {gameState.status === 'in_progress' && (
                         <div className="flex flex-col items-center justify-center w-full mb-6 gap-3">
-                          <p className="text-lg font-bold text-[var(--text-primary)] text-center">
-                            The game has started. Good luck!
-                          </p>
                           <div className="flex w-full gap-3 mt-2">
                             <button 
                               onClick={() => {
@@ -2488,8 +2705,8 @@ function PlayOnlineContent() {
                       )}
 
                       {gameState.status === 'waiting' && (
-                        <p className="text-sm text-[var(--text-secondary)] text-center mb-6">
-                          Waiting for opponent to join...
+                        <p className="text-sm text-[var(--text-secondary)] text-center mb-6 tabular-nums">
+                          {gameState.timeControl ?? selectedTimeControl} · {gameState.variant ?? "standard"} · {gameState.isRated ? "Rated" : "Casual"}
                         </p>
                       )}
                       
@@ -2513,7 +2730,7 @@ function PlayOnlineContent() {
                         }}
                         className="mt-6 text-[var(--text-muted)] hover:text-[var(--text-primary)] font-semibold text-sm transition-colors"
                       >
-                        Leave Match
+                        {gameState.status === 'waiting' || gameState.status === 'invite_only' ? "Cancel Search" : "Leave Match"}
                       </button>
                     </div>
                   ) : (
@@ -2548,11 +2765,16 @@ function PlayOnlineContent() {
 
                       {/* Rating Range Selection */}
                       {isRated && (
-                        <div className="mt-4 flex flex-col transition-all duration-300 animate-in fade-in slide-in-from-top-2">
-                          <span className="text-sm font-semibold text-[var(--text-primary)] mb-2">Rating Range</span>
+                        <div className="mt-4 flex flex-col transition-all duration-200">
+                          <span className="text-xs font-semibold text-[var(--text-secondary)] mb-2">Rating Range</span>
                           <div className="flex items-center space-x-3">
                             <div className="relative flex-1">
-                              <select className="w-full bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)] border border-[var(--border)] text-[var(--text-primary)] rounded-lg px-3 py-2.5 outline-none appearance-none font-bold text-sm cursor-pointer transition-colors">
+                              <select
+                                aria-label="Minimum rating offset"
+                                value={ratingMinOffset === null ? "any" : String(ratingMinOffset)}
+                                onChange={(e) => setRatingMinOffset(e.target.value === "any" ? null : parseInt(e.target.value, 10))}
+                                className="w-full bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)] border border-[var(--border)] text-[var(--text-primary)] rounded-lg px-3 py-2 outline-none appearance-none font-bold text-sm cursor-pointer transition-colors"
+                              >
                                 <option value="any">Any</option>
                                 <option value="-25">-25</option>
                                 <option value="-50">-50</option>
@@ -2562,21 +2784,47 @@ function PlayOnlineContent() {
                               <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--text-muted)] pointer-events-none" />
                             </div>
                             
-                            <span className="text-[15px] font-[900] text-[var(--cta-bg)] px-1">557</span>
+                            <span className="text-[14px] font-bold font-mono tabular-nums text-[var(--text-primary)] px-1">{myProfile?.rating ?? 1200}</span>
                             
                             <div className="relative flex-1">
-                              <select className="w-full bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)] border border-[var(--border)] text-[var(--text-primary)] rounded-lg px-3 py-2.5 outline-none appearance-none font-bold text-sm cursor-pointer transition-colors">
+                              <select
+                                aria-label="Maximum rating offset"
+                                value={ratingMaxOffset === null ? "any" : String(ratingMaxOffset)}
+                                onChange={(e) => setRatingMaxOffset(e.target.value === "any" ? null : parseInt(e.target.value, 10))}
+                                className="w-full bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)] border border-[var(--border)] text-[var(--text-primary)] rounded-lg px-3 py-2 outline-none appearance-none font-bold text-sm cursor-pointer transition-colors"
+                              >
                                 <option value="any">Any</option>
-                                <option value="+25">+25</option>
-                                <option value="+50">+50</option>
-                                <option value="+100">+100</option>
-                                <option value="+200">+200</option>
+                                <option value="25">+25</option>
+                                <option value="50">+50</option>
+                                <option value="100">+100</option>
+                                <option value="200">+200</option>
                               </select>
                               <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--text-muted)] pointer-events-none" />
                             </div>
                           </div>
                         </div>
                       )}
+
+                      {/* Play As Color Preference */}
+                      <div className="mt-4 flex items-center justify-between gap-3">
+                        <span className="text-xs font-semibold text-[var(--text-secondary)]">Play As</span>
+                        <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-0.5">
+                          {(["random", "white", "black"] as const).map((pref) => (
+                            <button
+                              key={pref}
+                              type="button"
+                              onClick={() => setColorPref(pref)}
+                              className={`px-2.5 py-1 rounded-md text-xs font-semibold capitalize transition-colors ${
+                                colorPref === pref
+                                  ? "bg-[var(--cta-bg)] text-[var(--cta-text)]"
+                                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {pref}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     </div>
 
                     {/* Categories */}
@@ -2590,7 +2838,6 @@ function PlayOnlineContent() {
                             <div className="flex items-center space-x-2 mb-3">
                               <Icon className={`w-4 h-4 ${category.iconColor}`} />
                               <span className="text-[var(--text-primary)] font-bold text-sm tracking-wide">{category.category}</span>
-                              {category.hasInfo && <Info className="w-4 h-4 text-[var(--text-muted)] ml-1" />}
                             </div>
                             <div className="grid grid-cols-3 gap-2">
                               {visibleItems.map(item => (
@@ -2630,7 +2877,14 @@ function PlayOnlineContent() {
                       if (!userId) return router.push("/login");
                       try {
                         setIsSearching(true);
-                        const result = await findOrCreateMatch(selectedTimeControl);
+                        const result = await findOrCreateMatch({
+                          timeControl: selectedTimeControl,
+                          variant: selectedVariant === "custom" ? "standard" : selectedVariant,
+                          isRated,
+                          ratingMin: isRated ? ratingMinOffset : null,
+                          ratingMax: isRated ? ratingMaxOffset : null,
+                          colorPref,
+                        });
                         if (result.error === "needs_onboarding") {
                           router.push("/onboarding");
                         } else if (result.error === "self_in_game" && result.matchId) {
@@ -2650,7 +2904,7 @@ function PlayOnlineContent() {
                       }
                     }}
                     disabled={isSearching || !!matchId}
-                    className={`w-full text-[28px] font-[900] py-4 rounded-xl transition-all tracking-wide ${isSearching || matchId ? 'bg-gray-500 text-white cursor-not-allowed opacity-70' : 'bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] shadow-[0_6px_0_var(--cta-shadow)] active:translate-y-[6px] active:shadow-none'}`}
+                    className={`w-full text-[22px] font-extrabold py-3.5 rounded-xl transition-all tracking-wide ${isSearching || matchId ? 'bg-[var(--surface-hover)] text-[var(--text-muted)] border border-[var(--border)] cursor-not-allowed' : 'bg-[var(--cta-bg)] hover:bg-[var(--cta-hover)] text-[var(--cta-text)] shadow-md hover:shadow-lg active:scale-[0.99]'}`}
                   >
                     {isSearching ? "Searching..." : matchId ? "In Game" : "Play"}
                   </button>
@@ -2712,13 +2966,19 @@ function PlayOnlineContent() {
                         <div 
                           key={variant.id}
                           className="w-full relative"
-                          onMouseEnter={() => setPreviewVariant(variant.id)}
+                          onMouseEnter={() => { if (!variant.disabled) setPreviewVariant(variant.id); }}
                           onMouseLeave={() => setPreviewVariant(null)}
                         >
                           <Tooltip content={variant.desc}>
                             <button 
-                              onClick={() => setSelectedVariant(variant.id)}
-                              className={`w-full text-left px-4 py-3 rounded-lg hover:bg-[var(--surface-hover)] transition-colors flex items-center group ${selectedVariant === variant.id ? "bg-[var(--surface-hover)]" : ""}`}
+                              type="button"
+                              disabled={variant.disabled}
+                              onClick={() => { if (!variant.disabled) setSelectedVariant(variant.id); }}
+                              className={`w-full text-left px-4 py-3 rounded-lg transition-colors flex items-center group ${
+                                variant.disabled
+                                  ? "opacity-45 cursor-not-allowed"
+                                  : `hover:bg-[var(--surface-hover)] ${selectedVariant === variant.id ? "bg-[var(--surface-hover)]" : ""}`
+                              }`}
                             >
                               {iconData.Icon ? (
                                 <iconData.Icon 
@@ -2740,6 +3000,11 @@ function PlayOnlineContent() {
                               <span className={`text-[15px] font-semibold transition-colors ${selectedVariant === variant.id || previewVariant === variant.id ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]"}`}>
                                 {variant.label}
                               </span>
+                              {variant.badge && (
+                                <span className="ml-auto text-[10px] font-semibold px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--text-muted)]">
+                                  {variant.badge}
+                                </span>
+                              )}
                             </button>
                           </Tooltip>
                         </div>
@@ -2759,7 +3024,11 @@ function PlayOnlineContent() {
                 onInviteFriend={async (friend) => {
                   try {
                     let initialPgn = "";
-                    if (selectedVariant === "custom") {
+                    let initialFenVal = selectedVariant === "custom" ? customFen : undefined;
+                    if (selectedVariant === "chess960") {
+                      initialFenVal = `${generateChess960BackRank()} w KQkq - 0 1`;
+                      initialPgn = `[Variant "chess960"]\n[FEN "${initialFenVal}"]\n[SetUp "1"]\n\n`;
+                    } else if (selectedVariant === "custom") {
                       initialPgn = `[Variant "From Position"]\n[FEN "${customFen}"]\n[SetUp "1"]\n\n`;
                     } else if (selectedVariant !== "standard") {
                       initialPgn = `[Variant "${selectedVariant}"]\n\n`;
@@ -2771,8 +3040,10 @@ function PlayOnlineContent() {
                       initialPgn,
                       selectedTimeControl,
                       selectedVariant,
-                      selectedVariant === "custom" ? customFen : undefined,
-                      friend.id
+                      initialFenVal,
+                      friend.id,
+                      isRated,
+                      colorPref
                     );
 
                     if ("error" in result && result.error) {

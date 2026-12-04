@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
-export type MatchStatus = "waiting" | "invite_only" | "in_progress" | "finished" | "abandoned";
+export type MatchStatus = "waiting" | "invite_only" | "in_progress" | "finished" | "abandoned" | "aborted";
 
 export interface RealtimeMatchState {
   pgn: string;
@@ -16,6 +16,10 @@ export interface RealtimeMatchState {
   timeControl: string | null;
   variant: string | null;
   initialFen: string | null;
+  isRated: boolean;
+  whiteTimeMs: number | null;
+  blackTimeMs: number | null;
+  lastMoveAt: string | null;
   updatedAt: string | null;
 }
 
@@ -36,6 +40,10 @@ const INITIAL_GAME_STATE: RealtimeMatchState = {
   timeControl: null,
   variant: null,
   initialFen: null,
+  isRated: true,
+  whiteTimeMs: null,
+  blackTimeMs: null,
+  lastMoveAt: null,
   updatedAt: null,
 };
 
@@ -107,6 +115,10 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
           timeControl: data.time_control,
           variant: data.variant,
           initialFen: data.initial_fen,
+          isRated: data.is_rated ?? true,
+          whiteTimeMs: data.white_time_ms ?? null,
+          blackTimeMs: data.black_time_ms ?? null,
+          lastMoveAt: data.last_move_at ?? null,
           updatedAt: data.updated_at,
         }));
       }
@@ -118,6 +130,38 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
       cancelled = true;
     };
   }, [matchId, supabase]);
+
+  // Fallback poll while in matchmaking waiting state so match start never stalls if WS misses UPDATE
+  useEffect(() => {
+    if (!matchId || (gameState.status !== "waiting" && gameState.status !== "invite_only")) return;
+    const poll = setInterval(async () => {
+      const { data } = await supabase
+        .from("matches")
+        .select("*")
+        .eq("id", matchId)
+        .single();
+      if (data && data.status !== gameState.status) {
+        setGameState(prev => ({
+          ...prev,
+          status: data.status,
+          pgn: data.pgn || prev.pgn,
+          whitePlayerId: data.white_player_id,
+          blackPlayerId: data.black_player_id,
+          winnerId: data.winner_id ?? null,
+          chatStatus: data.chat_status || prev.chatStatus,
+          timeControl: data.time_control ?? prev.timeControl,
+          variant: data.variant ?? prev.variant,
+          initialFen: data.initial_fen ?? prev.initialFen,
+          isRated: data.is_rated ?? prev.isRated,
+          whiteTimeMs: data.white_time_ms ?? prev.whiteTimeMs,
+          blackTimeMs: data.black_time_ms ?? prev.blackTimeMs,
+          lastMoveAt: data.last_move_at ?? prev.lastMoveAt,
+          updatedAt: data.updated_at ?? prev.updatedAt,
+        }));
+      }
+    }, 2500);
+    return () => clearInterval(poll);
+  }, [matchId, gameState.status, supabase]);
 
   // Set up Realtime subscriptions (presence, broadcast, postgres_changes)
   useEffect(() => {
@@ -158,6 +202,9 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
           ...prev,
           pgn: payload.pgn,
           latestMove: payload.latestMove,
+          whiteTimeMs: typeof payload.whiteTimeMs === "number" ? payload.whiteTimeMs : prev.whiteTimeMs,
+          blackTimeMs: typeof payload.blackTimeMs === "number" ? payload.blackTimeMs : prev.blackTimeMs,
+          lastMoveAt: payload.lastMoveAt ?? new Date().toISOString(),
         }));
       })
       .on("broadcast", { event: "game_over" }, ({ payload }: any) => {
@@ -232,7 +279,8 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
               payload.new.status === "in_progress" &&
               countPgnTokens(prev.pgn) > countPgnTokens(incomingPgn);
 
-            const isAlreadyTerminal = prev.status === "finished" || prev.status === "abandoned";
+            const isAlreadyTerminal =
+              prev.status === "finished" || prev.status === "abandoned" || prev.status === "aborted";
             const nextStatus =
               isAlreadyTerminal && payload.new.status === "in_progress"
                 ? prev.status
@@ -259,6 +307,10 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
               timeControl: payload.new.time_control ?? prev.timeControl,
               variant: payload.new.variant ?? prev.variant,
               initialFen: payload.new.initial_fen ?? prev.initialFen,
+              isRated: payload.new.is_rated ?? prev.isRated,
+              whiteTimeMs: payload.new.white_time_ms ?? prev.whiteTimeMs,
+              blackTimeMs: payload.new.black_time_ms ?? prev.blackTimeMs,
+              lastMoveAt: payload.new.last_move_at ?? prev.lastMoveAt,
               updatedAt: payload.new.updated_at ?? prev.updatedAt,
             };
           });
@@ -326,16 +378,37 @@ export function useRealtimeMatch(matchId: string | null, currentUserId?: string 
     };
   }, [matchId, currentUserId, supabase]);
 
-  const sendMove = useCallback((newPgn: string, latestMove?: string) => {
-    setGameState(prev => ({ ...prev, pgn: newPgn, latestMove }));
-    if (!channelRef.current) return;
+  const sendMove = useCallback(
+    (
+      newPgn: string,
+      latestMove?: string,
+      clocks?: { whiteTimeMs: number; blackTimeMs: number }
+    ) => {
+      const nowIso = new Date().toISOString();
+      setGameState(prev => ({
+        ...prev,
+        pgn: newPgn,
+        latestMove,
+        whiteTimeMs: clocks?.whiteTimeMs ?? prev.whiteTimeMs,
+        blackTimeMs: clocks?.blackTimeMs ?? prev.blackTimeMs,
+        lastMoveAt: nowIso,
+      }));
+      if (!channelRef.current) return;
 
-    channelRef.current.send({
-      type: "broadcast",
-      event: "move",
-      payload: { pgn: newPgn, latestMove },
-    });
-  }, []);
+      channelRef.current.send({
+        type: "broadcast",
+        event: "move",
+        payload: {
+          pgn: newPgn,
+          latestMove,
+          whiteTimeMs: clocks?.whiteTimeMs,
+          blackTimeMs: clocks?.blackTimeMs,
+          lastMoveAt: nowIso,
+        },
+      });
+    },
+    []
+  );
 
   const sendGameOver = useCallback((status: MatchStatus, winnerId: string | null, reason?: string, pgn?: string) => {
     setGameState(prev => ({

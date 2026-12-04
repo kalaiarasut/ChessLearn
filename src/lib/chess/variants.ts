@@ -1,0 +1,574 @@
+import { Chess, type Color, type Move, type PieceSymbol, type Square } from "chess.js";
+
+export type OnlineVariantId =
+  | "standard"
+  | "chess960"
+  | "kingOfTheHill"
+  | "3check"
+  | "atomic"
+  | "crazyhouse"
+  | "horde"
+  | "racingKings"
+  | "custom";
+
+export type DropPieceSymbol = "p" | "n" | "b" | "r" | "q";
+
+export const VARIANT_INITIAL_FENS: Partial<Record<OnlineVariantId, string>> = {
+  standard: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+  horde: "rnbqkbnr/pppppppp/8/1PP2PP1/PPPPPPPP/PPPPPPPP/PPPPPPPP/PPPPPPPP w kq - 0 1",
+  racingKings: "8/8/8/8/8/8/krbnNBRK/qrbnNBRQ w - - 0 1",
+};
+
+const KOT_HILLS = new Set<string>(["d4", "d5", "e4", "e5"]);
+const FILES = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+export interface CrazyhousePockets {
+  w: Record<DropPieceSymbol, number>;
+  b: Record<DropPieceSymbol, number>;
+}
+
+export interface VariantGameSnapshot {
+  variant: OnlineVariantId;
+  initialFen: string;
+  fen: string;
+  turn: Color;
+  history: string[];
+  checkCounts: { w: number; b: number };
+  pockets: CrazyhousePockets;
+  inCheck: boolean;
+  isGameOver: boolean;
+  winnerColor: Color | "draw" | null;
+  gameOverReason: string | null;
+  board: ReturnType<Chess["board"]>;
+  chess: Chess;
+}
+
+function emptyPockets(): CrazyhousePockets {
+  return {
+    w: { p: 0, n: 0, b: 0, r: 0, q: 0 },
+    b: { p: 0, n: 0, b: 0, r: 0, q: 0 },
+  };
+}
+
+export function normalizeVariantId(variant?: string | null): OnlineVariantId {
+  switch (variant) {
+    case "chess960":
+    case "kingOfTheHill":
+    case "3check":
+    case "atomic":
+    case "crazyhouse":
+    case "horde":
+    case "racingKings":
+    case "custom":
+      return variant;
+    default:
+      return "standard";
+  }
+}
+
+export function getDefaultFenForVariant(variant: OnlineVariantId, explicitFen?: string | null): string {
+  if (explicitFen && explicitFen.trim()) return explicitFen.trim();
+  return VARIANT_INITIAL_FENS[variant] ?? VARIANT_INITIAL_FENS.standard!;
+}
+
+/**
+ * Extracts `[Variant "..."]`, `[FEN "..."]`, and clean SAN/drop tokens from PGN text
+ * without calling chess.js strict PGN parser (which rejects non-standard FENs/drops).
+ */
+export function parsePgnData(pgn: string): {
+  variantFromHeader: string | null;
+  fenFromHeader: string | null;
+  tokens: string[];
+} {
+  if (!pgn || !pgn.trim()) {
+    return { variantFromHeader: null, fenFromHeader: null, tokens: [] };
+  }
+
+  const fenMatch = pgn.match(/\[FEN\s+"([^"]+)"\]/i);
+  const variantMatch = pgn.match(/\[Variant\s+"([^"]+)"\]/i);
+
+  const body = pgn
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/\{[^}]*\}/g, " ")
+    .replace(/;[^\n]*/g, " ")
+    .replace(/\d+\.+/g, " ")
+    .replace(/\b(1-0|0-1|1\/2-1\/2|\*)\b/g, " ")
+    .trim();
+
+  const tokens = body ? body.split(/\s+/).filter(Boolean) : [];
+  return {
+    variantFromHeader: variantMatch?.[1] ?? null,
+    fenFromHeader: fenMatch?.[1] ?? null,
+    tokens,
+  };
+}
+
+export function buildVariantPgn(
+  variant: OnlineVariantId,
+  initialFen: string,
+  tokens: string[]
+): string {
+  const headers: string[] = [];
+  if (variant !== "standard") {
+    headers.push(`[Variant "${variant}"]`);
+  }
+  const standardFen = VARIANT_INITIAL_FENS.standard!;
+  if (initialFen && initialFen !== standardFen) {
+    headers.push(`[FEN "${initialFen}"]`);
+    headers.push(`[SetUp "1"]`);
+  }
+
+  const pairs: string[] = [];
+  for (let i = 0; i < tokens.length; i += 2) {
+    const moveNum = Math.floor(i / 2) + 1;
+    const w = tokens[i];
+    const b = tokens[i + 1];
+    pairs.push(b ? `${moveNum}. ${w} ${b}` : `${moveNum}. ${w}`);
+  }
+
+  const movetext = pairs.join(" ");
+  if (headers.length === 0) return movetext;
+  return `${headers.join("\n")}\n\n${movetext}`;
+}
+
+function loadChessSafe(fen: string): Chess {
+  const c = new Chess();
+  c.load(fen, { skipValidation: true });
+  return c;
+}
+
+function findKingSquare(chess: Chess, color: Color): Square | null {
+  const board = chess.board();
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const piece = board[r][f];
+      if (piece && piece.type === "k" && piece.color === color) {
+        return piece.square;
+      }
+    }
+  }
+  return null;
+}
+
+function countColorPieces(chess: Chess, color: Color): number {
+  let count = 0;
+  for (const row of chess.board()) {
+    for (const p of row) {
+      if (p && p.color === color) count++;
+    }
+  }
+  return count;
+}
+
+function toggleFenTurn(fen: string, resetEnPassant: boolean = false): string {
+  const parts = fen.split(" ");
+  if (parts.length < 6) return fen;
+  const nextTurn = parts[1] === "w" ? "b" : "w";
+  parts[1] = nextTurn;
+  if (resetEnPassant) parts[3] = "-";
+  if (nextTurn === "w") {
+    parts[5] = String((parseInt(parts[5] || "1", 10) || 1) + 1);
+  }
+  return parts.join(" ");
+}
+
+function applyAtomicExplosion(chess: Chess, toSquare: Square): {
+  explodedWhiteKing: boolean;
+  explodedBlackKing: boolean;
+} {
+  const fileIdx = FILES.indexOf(toSquare[0]);
+  const rankNum = parseInt(toSquare[1], 10);
+
+  let explodedWhiteKing = false;
+  let explodedBlackKing = false;
+
+  for (let df = -1; df <= 1; df++) {
+    for (let dr = -1; dr <= 1; dr++) {
+      const nf = fileIdx + df;
+      const nr = rankNum + dr;
+      if (nf < 0 || nf > 7 || nr < 1 || nr > 8) continue;
+      const sq = `${FILES[nf]}${nr}` as Square;
+      const target = chess.get(sq);
+      if (!target) continue;
+      // Indirect explosion preserves pawns; center square always explodes (capturing piece dies too)
+      if (df === 0 && dr === 0) {
+        if (target.type === "k") {
+          if (target.color === "w") explodedWhiteKing = true;
+          else explodedBlackKing = true;
+        }
+        chess.remove(sq);
+      } else if (target.type !== "p") {
+        if (target.type === "k") {
+          if (target.color === "w") explodedWhiteKing = true;
+          else explodedBlackKing = true;
+        }
+        chess.remove(sq);
+      }
+    }
+  }
+
+  return { explodedWhiteKing, explodedBlackKing };
+}
+
+/**
+ * Returns legal target moves from a square under the active variant's rules.
+ */
+export function getVariantLegalMoves(
+  snapshot: VariantGameSnapshot,
+  fromSquare: Square
+): Array<{ to: Square; isCapture: boolean; isPromotion: boolean }> {
+  if (snapshot.isGameOver) return [];
+
+  const testChess = loadChessSafe(snapshot.fen);
+  const rawMoves = testChess.moves({ square: fromSquare, verbose: true }) as Move[];
+
+  return rawMoves
+    .filter((m) => {
+      if (snapshot.variant === "atomic") {
+        const sim = loadChessSafe(snapshot.fen);
+        const moverColor = sim.turn();
+        const played = sim.move({ from: m.from, to: m.to, promotion: m.promotion || "q" });
+        if (!played) return false;
+        if (played.captured) {
+          const { explodedWhiteKing, explodedBlackKing } = applyAtomicExplosion(sim, played.to);
+          if (moverColor === "w" && explodedWhiteKing) return false;
+          if (moverColor === "b" && explodedBlackKing) return false;
+          // Note: chess.js checked check BEFORE explosion; after explosion verify mover didn't walk into check
+          const oppKing = findKingSquare(sim, moverColor === "w" ? "b" : "w");
+          if (oppKing && sim.inCheck()) return false;
+        }
+        return true;
+      }
+
+      if (snapshot.variant === "racingKings") {
+        const sim = loadChessSafe(snapshot.fen);
+        sim.move({ from: m.from, to: m.to, promotion: m.promotion || "q" });
+        // Giving check is illegal in Racing Kings
+        return !sim.inCheck();
+      }
+
+      return true;
+    })
+    .map((m) => ({
+      to: m.to as Square,
+      isCapture: Boolean(m.captured),
+      isPromotion: Boolean(m.promotion),
+    }));
+}
+
+export function getVariantLegalDropSquares(
+  snapshot: VariantGameSnapshot,
+  piece: DropPieceSymbol
+): Square[] {
+  if (snapshot.isGameOver) return [];
+  if (snapshot.variant !== "crazyhouse") return [];
+  const color = snapshot.turn;
+  if ((snapshot.pockets[color][piece] ?? 0) <= 0) return [];
+
+  const legal: Square[] = [];
+  const board = snapshot.board;
+
+  for (let r = 0; r < 8; r++) {
+    const rankNum = 8 - r;
+    if (piece === "p" && (rankNum === 1 || rankNum === 8)) continue;
+    for (let f = 0; f < 8; f++) {
+      if (board[r][f] !== null) continue;
+      const sq = `${FILES[f]}${rankNum}` as Square;
+      const sim = loadChessSafe(snapshot.fen);
+      sim.put({ type: piece, color }, sq);
+      // Drop is legal only if the dropper's king is NOT in check afterward
+      if (!sim.inCheck()) {
+        legal.push(sq);
+      }
+    }
+  }
+  return legal;
+}
+
+/**
+ * Reconstructs the complete variant state from PGN + variant + optional initialFen.
+ */
+export function replayVariantGame(args: {
+  variant?: string | null;
+  pgn?: string | null;
+  initialFen?: string | null;
+}): VariantGameSnapshot {
+  const parsed = parsePgnData(args.pgn || "");
+  const variant = normalizeVariantId(args.variant ?? parsed.variantFromHeader);
+  const initialFen = getDefaultFenForVariant(variant, args.initialFen ?? parsed.fenFromHeader);
+
+  const chess = loadChessSafe(initialFen);
+  const history: string[] = [];
+  const checkCounts = { w: 0, b: 0 };
+  const pockets = emptyPockets();
+
+  let isGameOver = false;
+  let winnerColor: Color | "draw" | null = null;
+  let gameOverReason: string | null = null;
+
+  for (const token of parsed.tokens) {
+    if (isGameOver) break;
+    const mover = chess.turn();
+
+    // Crazyhouse drop syntax e.g. "N@f3" or "P@e4"
+    const dropMatch = token.match(/^([PNBRQ])@([a-h][1-8])[+#]?$/i);
+    if (dropMatch && variant === "crazyhouse") {
+      const pieceType = dropMatch[1].toLowerCase() as DropPieceSymbol;
+      const targetSq = dropMatch[2].toLowerCase() as Square;
+      if (pockets[mover][pieceType] <= 0 || chess.get(targetSq)) continue;
+
+      chess.put({ type: pieceType, color: mover }, targetSq);
+      chess.load(toggleFenTurn(chess.fen(), true), { skipValidation: true });
+      pockets[mover][pieceType] -= 1;
+      history.push(`${pieceType.toUpperCase()}@${targetSq}`);
+
+      if (chess.isCheckmate()) {
+        isGameOver = true;
+        winnerColor = mover;
+        gameOverReason = "by Checkmate";
+      } else if (chess.isStalemate()) {
+        isGameOver = true;
+        winnerColor = "draw";
+        gameOverReason = "by Stalemate";
+      }
+      continue;
+    }
+
+    let moveObj: Move | null = null;
+    try {
+      moveObj = chess.move(token);
+    } catch {
+      moveObj = null;
+    }
+    if (!moveObj) break;
+
+    history.push(moveObj.san);
+
+    // Atomic capture explosion
+    if (variant === "atomic" && moveObj.captured) {
+      const { explodedWhiteKing, explodedBlackKing } = applyAtomicExplosion(chess, moveObj.to);
+      chess.load(chess.fen(), { skipValidation: true });
+      if (explodedWhiteKing && !explodedBlackKing) {
+        isGameOver = true;
+        winnerColor = "b";
+        gameOverReason = "by Atomic Explosion";
+        continue;
+      }
+      if (explodedBlackKing && !explodedWhiteKing) {
+        isGameOver = true;
+        winnerColor = "w";
+        gameOverReason = "by Atomic Explosion";
+        continue;
+      }
+    }
+
+    // Crazyhouse pocket capture
+    if (variant === "crazyhouse" && moveObj.captured && moveObj.captured !== "k") {
+      const dropSym = (moveObj.captured === "p" ||
+      moveObj.captured === "n" ||
+      moveObj.captured === "b" ||
+      moveObj.captured === "r" ||
+      moveObj.captured === "q"
+        ? moveObj.captured
+        : "p") as DropPieceSymbol;
+      pockets[mover][dropSym] += 1;
+    }
+
+    // King of the Hill
+    if (variant === "kingOfTheHill" && moveObj.piece === "k" && KOT_HILLS.has(moveObj.to)) {
+      isGameOver = true;
+      winnerColor = mover;
+      gameOverReason = "by King of the Hill";
+      continue;
+    }
+
+    // 3-Check
+    const givesCheck = chess.inCheck();
+    if (variant === "3check" && givesCheck) {
+      checkCounts[mover] += 1;
+      if (checkCounts[mover] >= 3) {
+        isGameOver = true;
+        winnerColor = mover;
+        gameOverReason = "by 3-Check";
+        continue;
+      }
+    }
+
+    // Horde: Black wins if all White pieces are gone
+    if (variant === "horde" && countColorPieces(chess, "w") === 0) {
+      isGameOver = true;
+      winnerColor = "b";
+      gameOverReason = "by All Pieces Captured";
+      continue;
+    }
+
+    // Racing Kings: first king to rank 8 (with Black equalizing reply if White arrived on the prior half-move)
+    if (variant === "racingKings") {
+      const wKing = findKingSquare(chess, "w");
+      const bKing = findKingSquare(chess, "b");
+      const wOn8 = Boolean(wKing && wKing.endsWith("8"));
+      const bOn8 = Boolean(bKing && bKing.endsWith("8"));
+      if (mover === "b" && wOn8 && bOn8) {
+        isGameOver = true;
+        winnerColor = "draw";
+        gameOverReason = "by Racing Kings Draw";
+        continue;
+      }
+      if (mover === "b" && wOn8 && !bOn8) {
+        isGameOver = true;
+        winnerColor = "w";
+        gameOverReason = "by Racing Kings";
+        continue;
+      }
+      if (mover === "b" && bOn8 && !wOn8) {
+        isGameOver = true;
+        winnerColor = "b";
+        gameOverReason = "by Racing Kings";
+        continue;
+      }
+      if (mover === "w" && wOn8) {
+        // White reached 8th rank; if Black king has no legal non-checking rank-8 move available, White wins immediately
+        const bMoves = chess.moves({ verbose: true }) as Move[];
+        const bCanReach8 = bMoves.some((bm) => {
+          if (bm.piece !== "k" || !bm.to.endsWith("8")) return false;
+          const sim = loadChessSafe(chess.fen());
+          sim.move({ from: bm.from, to: bm.to });
+          return !sim.inCheck();
+        });
+        if (!bCanReach8) {
+          isGameOver = true;
+          winnerColor = "w";
+          gameOverReason = "by Racing Kings";
+          continue;
+        }
+      }
+    }
+
+    // Standard terminal checks (for non-exploded games)
+    if (chess.isCheckmate()) {
+      isGameOver = true;
+      winnerColor = mover;
+      gameOverReason = "by Checkmate";
+    } else if (chess.isStalemate()) {
+      isGameOver = true;
+      winnerColor = "draw";
+      gameOverReason = "by Stalemate";
+    } else if (chess.isThreefoldRepetition()) {
+      isGameOver = true;
+      winnerColor = "draw";
+      gameOverReason = "by Repetition";
+    } else if (chess.isInsufficientMaterial() && variant !== "horde") {
+      isGameOver = true;
+      winnerColor = "draw";
+      gameOverReason = "by Insufficient Material";
+    } else if (chess.isDraw() && variant !== "horde") {
+      isGameOver = true;
+      winnerColor = "draw";
+      gameOverReason = "by Draw";
+    }
+  }
+
+  return {
+    variant,
+    initialFen,
+    fen: chess.fen(),
+    turn: chess.turn(),
+    history,
+    checkCounts,
+    pockets,
+    inCheck: chess.inCheck(),
+    isGameOver,
+    winnerColor,
+    gameOverReason,
+    board: chess.board(),
+    chess,
+  };
+}
+
+/**
+ * Applies a player move or Crazyhouse drop on top of an existing VariantGameSnapshot,
+ * returning the next updated snapshot + normalized PGN if valid, or null if illegal.
+ */
+export function applyVariantMove(
+  snapshot: VariantGameSnapshot,
+  input:
+    | { type: "move"; from: Square; to: Square; promotion?: PieceSymbol }
+    | { type: "drop"; piece: DropPieceSymbol; to: Square }
+): {
+  next: VariantGameSnapshot;
+  pgn: string;
+  token: string;
+  wasCapture: boolean;
+  wasCastle: boolean;
+  wasPromotion: boolean;
+  rookFrom?: Square;
+  rookTo?: Square;
+} | null {
+  if (snapshot.isGameOver) return null;
+
+  if (input.type === "drop") {
+    const legalDrops = getVariantLegalDropSquares(snapshot, input.piece);
+    if (!legalDrops.includes(input.to)) return null;
+    const token = `${input.piece.toUpperCase()}@${input.to}`;
+    const nextTokens = [...snapshot.history, token];
+    const pgn = buildVariantPgn(snapshot.variant, snapshot.initialFen, nextTokens);
+    const next = replayVariantGame({
+      variant: snapshot.variant,
+      initialFen: snapshot.initialFen,
+      pgn,
+    });
+    return {
+      next,
+      pgn,
+      token,
+      wasCapture: false,
+      wasCastle: false,
+      wasPromotion: false,
+    };
+  }
+
+  const legal = getVariantLegalMoves(snapshot, input.from).find((m) => m.to === input.to);
+  if (!legal) return null;
+
+  const sim = loadChessSafe(snapshot.fen);
+  let played: Move | null = null;
+  try {
+    played = sim.move({
+      from: input.from,
+      to: input.to,
+      promotion: legal.isPromotion ? (input.promotion || "q") : undefined,
+    });
+  } catch {
+    return null;
+  }
+  if (!played) return null;
+
+  const nextTokens = [...snapshot.history, played.san];
+  const pgn = buildVariantPgn(snapshot.variant, snapshot.initialFen, nextTokens);
+  const next = replayVariantGame({
+    variant: snapshot.variant,
+    initialFen: snapshot.initialFen,
+    pgn,
+  });
+
+  let rookFrom: Square | undefined;
+  let rookTo: Square | undefined;
+  if (played.flags.includes("k")) {
+    rookFrom = played.color === "w" ? "h1" : "h8";
+    rookTo = played.color === "w" ? "f1" : "f8";
+  } else if (played.flags.includes("q")) {
+    rookFrom = played.color === "w" ? "a1" : "a8";
+    rookTo = played.color === "w" ? "d1" : "d8";
+  }
+
+  return {
+    next,
+    pgn,
+    token: played.san,
+    wasCapture: Boolean(played.captured),
+    wasCastle: played.flags.includes("k") || played.flags.includes("q"),
+    wasPromotion: Boolean(played.promotion),
+    rookFrom,
+    rookTo,
+  };
+}

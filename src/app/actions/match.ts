@@ -1,25 +1,59 @@
 "use server";
 
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { redirect } from "next/navigation";
 import { calculateNewRating } from "@/lib/glicko";
+import { replayVariantGame, parsePgnData } from "@/lib/chess/variants";
+
+export interface MatchmakingOptions {
+  timeControl?: string;
+  variant?: string;
+  isRated?: boolean;
+  ratingMin?: number | null;
+  ratingMax?: number | null;
+  colorPref?: "random" | "white" | "black";
+  tolerance?: number;
+}
+
+function parseTimeControlMs(tc?: string | null): number {
+  if (!tc) return 10 * 60 * 1000;
+  const minMatch = tc.match(/^(\d+)min$/);
+  if (minMatch) return parseInt(minMatch[1], 10) * 60 * 1000;
+  const incMatch = tc.match(/^(\d+)\|(\d+)$/);
+  if (incMatch) return parseInt(incMatch[1], 10) * 60 * 1000;
+  const secMatch = tc.match(/^(\d+)s$/);
+  if (secMatch) return parseInt(secMatch[1], 10) * 1000;
+  const dayMatch = tc.match(/^(\d+)d$/);
+  if (dayMatch) return parseInt(dayMatch[1], 10) * 86400 * 1000;
+  return 10 * 60 * 1000;
+}
 
 /**
- * Uses the join_matchmaking Postgres function to atomically find or create a match.
+ * Joins or creates a matchmaking queue entry strictly matching time control, variant,
+ * rated status, rating window, and player color preference.
  */
-export async function findOrCreateMatch(timeControl?: string) {
+export async function findOrCreateMatch(
+  input?: string | MatchmakingOptions
+) {
+  const opts: MatchmakingOptions =
+    typeof input === "string" ? { timeControl: input } : input ?? {};
+
   const supabase = await createSupabaseServerClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
   if (!user) {
     throw new Error("Must be logged in to play online.");
   }
 
-  // Check if profile exists
-  const { data: profile } = await supabase.from("profiles").select("rating").eq("id", user.id).single();
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("rating")
+    .eq("id", user.id)
+    .single();
+
   if (!profile) {
-    // Need to onboard
-    return { error: "needs_onboarding" };
+    return { error: "needs_onboarding" as const };
   }
 
   // Prevent joining/creating a new match if already in an active in-progress match
@@ -34,28 +68,47 @@ export async function findOrCreateMatch(timeControl?: string) {
     .maybeSingle();
 
   if (activeSelf?.id) {
-    return { error: "self_in_game", matchId: activeSelf.id, message: "You are already in another active game." };
+    return {
+      error: "self_in_game" as const,
+      matchId: activeSelf.id,
+      message: "You are already in another active game.",
+    };
   }
 
-  // Call the Postgres function
-  const { data: matchId, error } = await supabase.rpc("join_matchmaking", { rating_tolerance: 150.0 });
-  
+  const timeControl = opts.timeControl || "10min";
+  const variant = opts.variant || "standard";
+  const isRated = opts.isRated ?? true;
+  const colorPref = opts.colorPref ?? "random";
+
+  const { data: matchId, error } = await supabase.rpc("join_matchmaking", {
+    rating_tolerance: opts.tolerance ?? null,
+    p_time_control: timeControl,
+    p_variant: variant,
+    p_is_rated: isRated,
+    p_rating_min: opts.ratingMin ?? null,
+    p_rating_max: opts.ratingMax ?? null,
+    p_color_pref: colorPref,
+  });
+
   if (error) {
     console.error("Matchmaking error:", error);
     throw new Error("Failed to join matchmaking queue.");
   }
 
-  if (matchId && timeControl) {
-    await supabase
-      .from("matches")
-      .update({ time_control: timeControl })
-      .eq("id", matchId)
-      .eq("white_player_id", user.id)
-      .eq("status", "waiting")
-      .is("time_control", null);
-  }
+  return { matchId: matchId as string };
+}
 
-  return { matchId };
+/**
+ * Checks whether a waiting matchmaking room has transitioned to in_progress or been paired.
+ */
+export async function checkMatchmakingStatus(matchId: string) {
+  const supabase = await createSupabaseServerClient();
+  const { data } = await supabase
+    .from("matches")
+    .select("id, status, white_player_id, black_player_id")
+    .eq("id", matchId)
+    .single();
+  return data ?? null;
 }
 
 /**
@@ -66,10 +119,14 @@ export async function createFriendMatch(
   timeControl?: string,
   variant?: string,
   initialFen?: string,
-  targetFriendId?: string
+  targetFriendId?: string,
+  isRated: boolean = true,
+  colorPref: "random" | "white" | "black" = "random"
 ) {
   const supabase = await createSupabaseServerClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
   if (!user) throw new Error("Must be logged in.");
 
@@ -95,7 +152,10 @@ export async function createFriendMatch(
     const { data: statuses } = await supabase.rpc("get_players_in_active_game", {
       p_user_ids: [targetFriendId],
     });
-    if (Array.isArray(statuses) && statuses.some((s: any) => s.user_id === targetFriendId && s.in_game)) {
+    if (
+      Array.isArray(statuses) &&
+      statuses.some((s: any) => s.user_id === targetFriendId && s.in_game)
+    ) {
       return {
         error: "opponent_in_game" as const,
         message: "This player is already in another game.",
@@ -103,14 +163,24 @@ export async function createFriendMatch(
     }
   }
 
-  const { data: match, error } = await supabase.from("matches").insert({
-    white_player_id: user.id,
-    status: "invite_only",
-    pgn: initialPgn,
-    time_control: timeControl,
-    variant: variant,
-    initial_fen: initialFen
-  }).select("id").single();
+  const initMs = parseTimeControlMs(timeControl || "10min");
+
+  const { data: match, error } = await supabase
+    .from("matches")
+    .insert({
+      white_player_id: user.id,
+      status: "invite_only",
+      pgn: initialPgn,
+      time_control: timeControl || "10min",
+      variant: variant || "standard",
+      initial_fen: initialFen,
+      is_rated: isRated,
+      creator_color_pref: colorPref,
+      white_time_ms: initMs,
+      black_time_ms: initMs,
+    })
+    .select("id")
+    .single();
 
   if (error) throw new Error("Failed to create friend match.");
 
@@ -121,7 +191,7 @@ export async function rejectMatch(matchId: string) {
   const supabase = await createSupabaseServerClient();
   const { error } = await supabase
     .from("matches")
-    .update({ status: "abandoned" })
+    .update({ status: "abandoned", updated_at: new Date().toISOString() })
     .eq("id", matchId)
     .eq("status", "invite_only");
   if (error) throw new Error("Failed to reject match");
@@ -130,27 +200,29 @@ export async function rejectMatch(matchId: string) {
 
 export async function cancelOpenMatch(matchId: string) {
   const supabase = await createSupabaseServerClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
   if (!user) return { success: false };
 
   await supabase
     .from("matches")
     .update({ status: "abandoned", updated_at: new Date().toISOString() })
     .eq("id", matchId)
-    .eq("white_player_id", user.id)
+    .or(`white_player_id.eq.${user.id},black_player_id.eq.${user.id}`)
     .in("status", ["waiting", "invite_only"]);
 
   return { success: true };
 }
 
 /**
- * Joins an invite-only match as the black player.
- * Uses a SECURITY DEFINER Postgres function to bypass RLS.
+ * Joins an invite-only match as the second player (honoring creator color preference).
  */
-
 export async function joinFriendMatch(matchId: string) {
   const supabase = await createSupabaseServerClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
   if (!user) throw new Error("Must be logged in.");
 
@@ -174,7 +246,6 @@ export async function joinFriendMatch(matchId: string) {
     };
   }
 
-  // Use the SECURITY DEFINER RPC to bypass RLS safely
   const { error } = await supabase.rpc("join_invite_match", { match_id: matchId });
 
   if (error) {
@@ -190,27 +261,117 @@ export async function joinFriendMatch(matchId: string) {
 }
 
 /**
- * Updates the game PGN (called from the client periodically or at the end of the game).
- * For instant UI updates, we use Supabase Realtime Broadcast.
+ * Persists a validated online move and server clock snapshot on each move so refreshes
+ * and disconnects preserve exact board + clock state.
  */
-export async function syncGameState(matchId: string, pgn: string, status: string, winnerId?: string | null) {
+export async function commitOnlineMove(
+  matchId: string,
+  pgn: string,
+  whiteTimeMs: number,
+  blackTimeMs: number
+) {
   const supabase = await createSupabaseServerClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false };
+
+  const { data: match } = await supabase
+    .from("matches")
+    .select("id, status, variant, initial_fen, pgn, white_player_id, black_player_id")
+    .eq("id", matchId)
+    .single();
+
+  if (!match || match.status !== "in_progress") return { ok: false };
+  if (match.white_player_id !== user.id && match.black_player_id !== user.id) {
+    return { ok: false };
+  }
+
+  const prevCount = parsePgnData(match.pgn || "").tokens.length;
+  const nextSnapshot = replayVariantGame({
+    variant: match.variant,
+    initialFen: match.initial_fen,
+    pgn,
+  });
+
+  // Require valid forward progression under the active variant rules
+  if (nextSnapshot.history.length < prevCount) {
+    return { ok: false };
+  }
+
+  await supabase
+    .from("matches")
+    .update({
+      pgn,
+      white_time_ms: Math.max(0, Math.round(whiteTimeMs)),
+      black_time_ms: Math.max(0, Math.round(blackTimeMs)),
+      last_move_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", matchId)
+    .eq("status", "in_progress");
+
+  return { ok: true };
+}
+
+/**
+ * Finalizes or syncs terminal match state (resignation, checkmate, variant win, timeout,
+ * abandonment, or move-1 abort) and atomically applies Glicko-2 ratings for rated matches.
+ */
+export async function syncGameState(
+  matchId: string,
+  pgn: string,
+  status: string,
+  winnerId?: string | null
+) {
+  const supabase = await createSupabaseServerClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
   if (!user) return;
 
+  const { data: existingMatch } = await supabase
+    .from("matches")
+    .select("id, status, variant, initial_fen, white_player_id, black_player_id, is_rated")
+    .eq("id", matchId)
+    .single();
+
+  if (!existingMatch || existingMatch.status !== "in_progress") return;
+  if (
+    existingMatch.white_player_id !== user.id &&
+    existingMatch.black_player_id !== user.id
+  ) {
+    return;
+  }
+
+  // Server-verify natural variant/standard game-over winner if the game ended by board rules
+  const replayed = replayVariantGame({
+    variant: existingMatch.variant,
+    initialFen: existingMatch.initial_fen,
+    pgn,
+  });
+  let verifiedWinnerId = winnerId ?? null;
+  if (replayed.isGameOver) {
+    if (replayed.winnerColor === "w") verifiedWinnerId = existingMatch.white_player_id;
+    else if (replayed.winnerColor === "b") verifiedWinnerId = existingMatch.black_player_id;
+    else if (replayed.winnerColor === "draw") verifiedWinnerId = null;
+  }
+  if (status === "aborted") {
+    verifiedWinnerId = null;
+  }
+
   const runUpdate = async () => {
-    let query = supabase
+    return supabase
       .from("matches")
       .update({
         pgn,
         status,
-        winner_id: winnerId ?? null,
-        updated_at: new Date().toISOString()
+        winner_id: verifiedWinnerId,
+        updated_at: new Date().toISOString(),
       })
       .eq("id", matchId)
-      .eq("status", "in_progress");
-
-    return query.select("id, white_player_id, black_player_id, ratings_applied");
+      .eq("status", "in_progress")
+      .select("id, white_player_id, black_player_id, ratings_applied, is_rated");
   };
 
   let { data: updatedRows, error } = await runUpdate();
@@ -223,9 +384,14 @@ export async function syncGameState(matchId: string, pgn: string, status: string
     return;
   }
 
-  // If match finished or abandoned mid-game with a winner and hasn't had ratings applied yet, compute and atomically apply both players' ratings
-  if ((status === "finished" || (status === "abandoned" && Boolean(winnerId))) && updatedRows && updatedRows.length > 0) {
+  // Only rated finished or mid-game abandoned matches update Glicko-2 ratings (never casual or aborted)
+  if (
+    (status === "finished" || (status === "abandoned" && Boolean(verifiedWinnerId))) &&
+    updatedRows &&
+    updatedRows.length > 0
+  ) {
     const match = updatedRows[0];
+    if (match.is_rated === false) return;
     if (!match.white_player_id || !match.black_player_id || match.ratings_applied) return;
 
     const { data: profiles } = await supabase
@@ -239,8 +405,13 @@ export async function syncGameState(matchId: string, pgn: string, status: string
     if (wProfile && bProfile) {
       let wScore = 0.5;
       let bScore = 0.5;
-      if (winnerId === match.white_player_id) { wScore = 1; bScore = 0; }
-      else if (winnerId === match.black_player_id) { wScore = 0; bScore = 1; }
+      if (verifiedWinnerId === match.white_player_id) {
+        wScore = 1;
+        bScore = 0;
+      } else if (verifiedWinnerId === match.black_player_id) {
+        wScore = 0;
+        bScore = 1;
+      }
 
       const wParams = { rating: wProfile.rating, rd: wProfile.rd, vol: wProfile.volatility };
       const bParams = { rating: bProfile.rating, rd: bProfile.rd, vol: bProfile.volatility };
@@ -265,7 +436,10 @@ export async function syncGameState(matchId: string, pgn: string, status: string
   }
 }
 
-export async function setChatStatus(matchId: string, status: "disabled" | "pending_white" | "pending_black" | "enabled") {
+export async function setChatStatus(
+  matchId: string,
+  status: "disabled" | "pending_white" | "pending_black" | "enabled"
+) {
   const supabase = await createSupabaseServerClient();
   let query = supabase.from("matches").update({ chat_status: status }).eq("id", matchId);
   if (status === "pending_white" || status === "pending_black") {
